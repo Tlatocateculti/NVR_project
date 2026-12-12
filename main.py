@@ -1,5 +1,5 @@
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, RedirectResponse
+from fastapi import Body, FastAPI, Request, HTTPException
+from fastapi.responses import Response, StreamingResponse, FileResponse, JSONResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dvrip import DVRIPCam
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import xml.etree.ElementTree as ET
 import urllib.request
 import urllib.parse
@@ -167,7 +168,18 @@ class TimeSyncSettings(BaseModel):
     interval_minutes: int = 10
     target_keys: list[str] = []
     enabled: bool = True
+    dst_enabled: bool = True
     hidden: bool = False
+
+
+class DeviceTimeSyncRequest(BaseModel):
+    mode: Literal["auto", "container", "ntp", "manual"] = "auto"
+    manual_date: str = ""
+    manual_clock: str = ""
+    manual_time: str = ""
+    ntp_server: str = ""
+    timezone_offset: str = ""
+    dst_enabled: bool | None = None
 
 
 class CategoryMembers(BaseModel):
@@ -178,11 +190,26 @@ class DeviceAssignments(BaseModel):
     assignments: dict[str, int | None] = {}
 
 
-def tdk_aes_encrypt(password: str, user: str, nc: str) -> str:
-    """Szyfrowanie hasła AES-256-CBC (ZeroPadding) dla protokołu Qualvision/TDK (/tdkcgi)."""
-    key_hex = hashlib.sha256(f"{user}:{nc}".encode("utf-8")).hexdigest()
+class ChannelConfigUpdate(BaseModel):
+    name: str = ""
+    ip: str = ""
+    port: int = 34567
+    user: str = "admin"
+    password: str = ""
+    protocol: str = ""
+    timesync: bool = True
+    osd_show_time: bool | None = None
+    osd_show_name: bool | None = None
+
+
+class ChannelCameraTimeSyncRequest(BaseModel):
+    password: str = ""
+
+
+def tdk_aes_encrypt_with_key(plaintext: str, key_hex: str) -> str:
+    """AES-256-CBC (ZeroPadding) base64 helper used by /tdkcgi header & g.secure.ability salt."""
     iv_hex = b"0000000000000000".hex()
-    raw = password.encode("utf-8")
+    raw = plaintext.encode("utf-8")
     if len(raw) > 0:
         rem = len(raw) % 16
         raw += b"\x00" * (16 - rem if rem != 0 else 16)
@@ -193,6 +220,12 @@ def tdk_aes_encrypt(password: str, user: str, nc: str) -> str:
         input=raw,
     )
     return base64.b64encode(encrypted).decode("ascii")
+
+
+def tdk_aes_encrypt(password: str, user: str, nc: str) -> str:
+    """Szyfrowanie hasła AES-256-CBC (ZeroPadding) dla protokołu Qualvision/TDK (/tdkcgi)."""
+    key_hex = hashlib.sha256(f"{user}:{nc}".encode("utf-8")).hexdigest()
+    return tdk_aes_encrypt_with_key(password, key_hex)
 
 
 def tdk_send_command(ip: str, user: str, password: str, command: str, content: str = "", timeout: float = 12.0) -> ET.Element | None:
@@ -391,8 +424,13 @@ def init_db():
                  (id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL,
                   ntp_server TEXT NOT NULL, manual_time TEXT NOT NULL,
                   interval_minutes INTEGER NOT NULL, target_keys TEXT NOT NULL,
-                  enabled INTEGER NOT NULL, last_run_at REAL NOT NULL DEFAULT 0)''')
-    c.execute("INSERT OR IGNORE INTO time_sync_settings VALUES (1, 'container', 'pool.ntp.org', '', 10, '[]', 1, 0)")
+                  enabled INTEGER NOT NULL, last_run_at REAL NOT NULL DEFAULT 0,
+                  dst_enabled INTEGER NOT NULL DEFAULT 1)''')
+    try:
+        c.execute("ALTER TABLE time_sync_settings ADD COLUMN dst_enabled INTEGER NOT NULL DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass
+    c.execute("INSERT OR IGNORE INTO time_sync_settings (id, source, ntp_server, manual_time, interval_minutes, target_keys, enabled, last_run_at, dst_enabled) VALUES (1, 'container', 'pool.ntp.org', '', 10, '[]', 1, 0, 1)")
     c.execute('''CREATE TABLE IF NOT EXISTS discovery_networks
                  (cidr TEXT PRIMARY KEY, first_seen_at REAL NOT NULL, last_seen_at REAL NOT NULL,
                   devices_seen INTEGER NOT NULL DEFAULT 0)''')
@@ -435,6 +473,10 @@ def init_db():
     # The system group is permanent. It is a virtual group, so it needs no rows
     # in device_category_items and always contains every recorder and camera.
     c.execute("INSERT OR IGNORE INTO device_categories (name, hidden, system_key) VALUES ('Wszystkie urządzenia', 0, 'all')")
+    c.execute('''CREATE TABLE IF NOT EXISTS nvr_channel_credentials
+                 (dvr_id INTEGER NOT NULL, channel_number INTEGER NOT NULL,
+                  password TEXT NOT NULL,
+                  PRIMARY KEY(dvr_id, channel_number))''')
     # Connection state is transient and must never be persisted as part of a
     # channel name. Remove labels written by older versions of the application.
     c.execute("UPDATE channels SET name = REPLACE(name, ' [offline]', '') WHERE name LIKE '% [offline]'")
@@ -523,8 +565,8 @@ def hikvision_isapi_get(ip: str, user: str, password: str, path: str,
 
 
 def hikvision_isapi_post(ip: str, user: str, password: str, path: str, payload: bytes,
-                         timeout: float = 15) -> bytes | None:
-    """POST to Hikvision ISAPI with the device's Digest authentication."""
+                         timeout: float = 15, method: str = "POST") -> bytes | None:
+    """POST/PUT to Hikvision ISAPI with the device's Digest authentication."""
     url = f"http://{ip}{path}"
     password_manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
     password_manager.add_password(None, url, user, password)
@@ -533,7 +575,7 @@ def hikvision_isapi_post(ip: str, user: str, password: str, path: str, payload: 
         urllib.request.HTTPBasicAuthHandler(password_manager),
     )
     request = urllib.request.Request(url, data=payload,
-                                     headers={"Content-Type": "application/xml; charset=utf-8"}, method="POST")
+                                     headers={"Content-Type": "application/xml; charset=utf-8"}, method=method)
     try:
         with opener.open(request, timeout=timeout) as response:
             return response.read()
@@ -820,6 +862,39 @@ NVR_CHANNEL_CONFIGS_CACHE: dict[int, tuple[float, dict[int, dict]]] = {}
 NVR_CHANNEL_CONFIGS_TTL = 300  # seconds
 
 
+def resolve_masked_channel_password(dvr_id: int, channel_number: int,
+                                    raw_password: str, nvr_password: str) -> str:
+    """Resolve a usable camera password when newer R008.40xx firmware masks it as '******'."""
+    if raw_password and set(raw_password) != {"*"}:
+        return raw_password
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            override = conn.execute(
+                "SELECT password FROM nvr_channel_credentials WHERE dvr_id = ? AND channel_number = ?",
+                (dvr_id, channel_number),
+            ).fetchone()
+        if override and override[0]:
+            return override[0]
+    except sqlite3.Error:
+        pass
+    return nvr_password
+
+
+def invalidate_nvr_channel_streams(dvr_id: int, channel_number: int | None = None) -> None:
+    """Drop cached direct-camera configs and go2rtc stream signatures after a channel edit."""
+    NVR_CHANNEL_CONFIGS_CACHE.pop(dvr_id, None)
+    prefix = (
+        f"nvr_{dvr_id}_ch_{channel_number}_s_"
+        if channel_number is not None
+        else f"nvr_{dvr_id}_ch_"
+    )
+    with LIVE_STREAM_LOCK:
+        stale = [key for key in LIVE_STREAM_SIGNATURES if key.startswith(prefix)]
+        for key in stale:
+            LIVE_STREAM_SIGNATURES.pop(key, None)
+            STREAM_RTSP_SOURCES.pop(key, None)
+
+
 def get_nvr_channel_camera_config(dvr_id: int, channel: int) -> dict | None:
     """Retrieve direct camera connection parameters for an NVR channel if available."""
     now = time.time()
@@ -836,7 +911,7 @@ def get_nvr_channel_camera_config(dvr_id: int, channel: int) -> dict | None:
         if not row:
             return None
         ip, port, user, password = row
-        root = tdk_send_command(ip, user, password, "get.channelmanagement.config", timeout=3)
+        root = tdk_send_command(ip, user, password, "get.channelmanagement.config", timeout=5)
         configs: dict[int, dict] = {}
         if root is not None and root.findtext(".//error") in (None, "0"):
             for ch_elem in root.findall(".//channel"):
@@ -851,12 +926,14 @@ def get_nvr_channel_camera_config(dvr_id: int, channel: int) -> dict | None:
                 if not cam_ip or cam_ip in ("0.0.0.0", "127.0.0.1", ip):
                     continue
                 enabled_str = (cfg.findtext("enabled") or "").strip().lower()
+                raw_cam_pw = cfg.findtext("password") or ""
+                resolved_pw = resolve_masked_channel_password(dvr_id, ch_num, raw_cam_pw, password)
                 configs[ch_num] = {
                     "enabled": enabled_str in ("true", "1"),
                     "ip": cam_ip,
                     "port": int(cfg.findtext("port") or 554) if (cfg.findtext("port") or "").isdigit() else 554,
                     "user": (cfg.findtext("username") or "").strip(),
-                    "password": cfg.findtext("password") or "",
+                    "password": resolved_pw,
                     "remoteid": (cfg.findtext("remoteid") or "1").strip() or "1",
                     "protocol": (cfg.findtext("protocol") or "").strip().lower(),
                 }
@@ -1142,7 +1219,117 @@ def onvif_rtsp_connection(ip: str, user: str, password: str) -> tuple[int, str] 
         return None
 
 
-def onvif_read_device_time(ip: str, user: str, password: str) -> dict[str, str]:
+def app_timezone():
+    """Return the configured local timezone (Europe/Warsaw by default)."""
+    tz_name = os.environ.get("APP_TIMEZONE", "Europe/Warsaw").strip() or "Europe/Warsaw"
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return datetime.now().astimezone().tzinfo or timezone(timedelta(hours=1))
+
+
+def timezone_offset_minutes(local_dt: datetime) -> int:
+    offset = local_dt.utcoffset() or timedelta(0)
+    return round(offset.total_seconds() / 60)
+
+
+def standard_offset_minutes(local_dt: datetime) -> int:
+    offset = (local_dt.utcoffset() or timedelta(0)) - (local_dt.dst() or timedelta(0))
+    return round(offset.total_seconds() / 60)
+
+
+def format_gmt_offset(minutes: int) -> str:
+    sign = "+" if minutes >= 0 else "-"
+    abs_min = abs(minutes)
+    return f"gmt{sign}{abs_min // 60:02d}:{abs_min % 60:02d}"
+
+
+def parse_gmt_offset_minutes(label: str) -> int | None:
+    cleaned = (label or "").strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    match = re.match(r"^(?:gmt|utc)?\s*([+-])\s*(\d{1,2})(?::(\d{2}))?$", cleaned)
+    if not match:
+        return None
+    sign = 1 if match.group(1) == "+" else -1
+    hours = int(match.group(2))
+    mins = int(match.group(3) or "0")
+    if hours > 14 or mins >= 60:
+        return None
+    return sign * (hours * 60 + mins)
+
+
+def tdk_timezone_label(local_dt: datetime) -> str:
+    return format_gmt_offset(timezone_offset_minutes(local_dt))
+
+
+def posix_timezone_for_minutes(minutes: int, dst_enabled: bool = False) -> str:
+    if dst_enabled and minutes == 60:
+        return "CET-1CEST,M3.5.0/2,M10.5.0/3"
+    if not dst_enabled and minutes == 60:
+        return "CET-1"
+    if not dst_enabled and minutes == 120:
+        return "CEST-2"
+    sign = "-" if minutes >= 0 else "+"
+    abs_min = abs(minutes)
+    base = f"GMT{sign}{abs_min // 60}:{abs_min % 60:02d}" if abs_min % 60 else f"GMT{sign}{abs_min // 60}"
+    if dst_enabled:
+        dst_min = minutes + 60
+        dst_sign = "-" if dst_min >= 0 else "+"
+        dst_abs = abs(dst_min)
+        dst_part = f"DST{dst_sign}{dst_abs // 60}:{dst_abs % 60:02d}" if dst_abs % 60 else f"DST{dst_sign}{dst_abs // 60}"
+        return f"{base}{dst_part},M3.5.0/2,M10.5.0/3"
+    return base
+
+
+def posix_timezone_label(local_dt: datetime, dst_enabled: bool = False) -> str:
+    minutes = standard_offset_minutes(local_dt) if dst_enabled else timezone_offset_minutes(local_dt)
+    return posix_timezone_for_minutes(minutes, dst_enabled=dst_enabled)
+
+
+def hikvision_timezone_for_minutes(minutes: int, dst_enabled: bool = False) -> str:
+    sign = "-" if minutes > 0 else "+"
+    abs_min = abs(minutes)
+    base = f"CST{sign}{abs_min // 60}:{abs_min % 60:02d}:00"
+    if dst_enabled:
+        return f"{base}DST01:00:00,M3.5.0/02:00:00,M10.5.0/03:00:00"
+    return base
+
+
+def hikvision_timezone_label(local_dt: datetime, dst_enabled: bool = False) -> str:
+    minutes = standard_offset_minutes(local_dt) if dst_enabled else timezone_offset_minutes(local_dt)
+    return hikvision_timezone_for_minutes(minutes, dst_enabled=dst_enabled)
+
+
+def enrich_device_time_info(info: dict, reference_utc: datetime | None = None) -> dict:
+    enriched = dict(info)
+    raw = enriched.get("device_local_time") or enriched.get("recorder_local_time")
+    parsed_dt: datetime | None = None
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed_dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).replace(tzinfo=None, microsecond=0)
+        except ValueError:
+            parsed_dt = None
+    if parsed_dt is None and all(k in enriched for k in ("Year", "Month", "Day", "Hour", "Minute", "Second")):
+        try:
+            parsed_dt = datetime(
+                int(enriched["Year"]), int(enriched["Month"]), int(enriched["Day"]),
+                int(enriched["Hour"]), int(enriched["Minute"]), int(enriched["Second"]),
+            )
+        except (TypeError, ValueError):
+            parsed_dt = None
+    if parsed_dt is not None:
+        iso_str = parsed_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        enriched.setdefault("recorder_local_time", iso_str)
+        enriched["device_local_time"] = iso_str
+        enriched["date"] = parsed_dt.strftime("%Y-%m-%d")
+        enriched["clock"] = parsed_dt.strftime("%H:%M:%S")
+        ref_local = (reference_utc or datetime.now(timezone.utc)).astimezone(app_timezone()).replace(tzinfo=None, microsecond=0)
+        enriched["drift_seconds"] = round((parsed_dt - ref_local).total_seconds())
+    return enriched
+
+
+def onvif_read_device_time(ip: str, user: str, password: str) -> dict:
     """Read an ONVIF camera clock without exposing credentials."""
     root = onvif_soap_request(
         f"http://{ip}/onvif/device_service", user, password,
@@ -1150,14 +1337,34 @@ def onvif_read_device_time(ip: str, user: str, password: str) -> dict[str, str]:
         '<tds:GetSystemDateAndTime xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>',
     )
     allowed = {"Year", "Month", "Day", "Hour", "Minute", "Second", "DateTimeType", "TZ", "DaylightSavings"}
-    return {node.tag.split("}")[-1]: (node.text or "") for node in root.iter()
-            if node.tag.split("}")[-1] in allowed}
+    values = {node.tag.split("}")[-1]: (node.text or "") for node in root.iter()
+              if node.tag.split("}")[-1] in allowed}
+    local_node = next((node for node in root.iter() if node.tag.split("}")[-1] == "LocalDateTime"), None)
+    utc_node = next((node for node in root.iter() if node.tag.split("}")[-1] == "UTCDateTime"), None)
+    chosen_node = local_node if local_node is not None else utc_node
+    if chosen_node is not None:
+        for child in chosen_node.iter():
+            tag = child.tag.split("}")[-1]
+            if tag in {"Year", "Month", "Day", "Hour", "Minute", "Second"} and child.text:
+                values[tag] = child.text.strip()
+    if "TZ" in values and "timezone" not in values:
+        values["timezone"] = values["TZ"]
+    if "DaylightSavings" in values:
+        values["dst_enabled"] = values["DaylightSavings"].strip().lower() == "true"
+    values["dst_supported"] = True
+    if "DateTimeType" in values:
+        values["ntp_enabled"] = values["DateTimeType"].strip().lower() == "ntp"
+    return enrich_device_time_info(values)
 
 
 def onvif_set_device_time(ip: str, user: str, password: str, value: datetime,
-                          timezone_name: str = "CET-1") -> dict[str, str]:
+                          timezone_name: str | None = None,
+                          dst_enabled: bool = False) -> dict:
     """Set an ONVIF camera clock from an aware UTC datetime and verify it."""
     utc = value.astimezone(timezone.utc)
+    if timezone_name is None:
+        timezone_name = posix_timezone_label(utc.astimezone(app_timezone()), dst_enabled=dst_enabled)
+    dst_flag = "true" if dst_enabled else "false"
     date_time = (
         "<tt:Date><tt:Year>{}</tt:Year><tt:Month>{}</tt:Month><tt:Day>{}</tt:Day></tt:Date>"
         "<tt:Time><tt:Hour>{}</tt:Hour><tt:Minute>{}</tt:Minute><tt:Second>{}</tt:Second></tt:Time>"
@@ -1165,7 +1372,7 @@ def onvif_set_device_time(ip: str, user: str, password: str, value: datetime,
     body = (
         '<tds:SetSystemDateAndTime xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
         'xmlns:tt="http://www.onvif.org/ver10/schema">'
-        "<tds:DateTimeType>Manual</tds:DateTimeType><tds:DaylightSavings>false</tds:DaylightSavings>"
+        f"<tds:DateTimeType>Manual</tds:DateTimeType><tds:DaylightSavings>{dst_flag}</tds:DaylightSavings>"
         f"<tds:TimeZone><tt:TZ>{html.escape(timezone_name)}</tt:TZ></tds:TimeZone>"
         f"<tds:UTCDateTime>{date_time}</tds:UTCDateTime></tds:SetSystemDateAndTime>"
     )
@@ -1980,6 +2187,346 @@ def get_device_config(device_type: Literal["nvr", "camera"], device_id: int):
     return {"id": device_id, "type": device_type, **dict(zip(fields, row))}
 
 
+def parse_tdk_datetime(raw: str) -> datetime | None:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return None
+    if cleaned.endswith("z"):
+        cleaned = cleaned[:-1]
+    cleaned = cleaned.replace("t", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y.%m.%d %H:%M:%S"):
+        try:
+            return datetime.strptime(cleaned, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def build_tdk_time_payload(general_root: ET.Element, tz_label: str, dt_label: str,
+                           dst_enabled: bool | None = None,
+                           force_full: bool = False,
+                           target_year: int | None = None) -> str:
+    current_dst = (general_root.findtext(".//dstset/enabled") or "").strip().lower() == "true"
+    if dst_enabled is None:
+        if not force_full and not current_dst:
+            return (
+                f"<system><general>"
+                f"<timezone>{html.escape(tz_label)}</timezone>"
+                f"<datetime>{html.escape(dt_label)}</datetime>"
+                f"</general></system>"
+            )
+        target_dst = False
+    else:
+        target_dst = bool(dst_enabled)
+
+    datesplit = (general_root.findtext(".//datesplit/value") or "-").strip() or "-"
+    dateformat = (general_root.findtext(".//dateformat/value") or "yyyymmdd").strip() or "yyyymmdd"
+    timeformat = (general_root.findtext(".//timeformat/value") or "24hour").strip() or "24hour"
+    dst_type = (general_root.findtext(".//dstset/type/value") or "week").strip() or "week"
+    if target_dst:
+        dst_type = "week"
+    year_str = str(target_year or datetime.now().year)
+
+    def dst_edge(edge: str, default_month: str, default_hour: str) -> str:
+        if target_dst:
+            return (
+                f"<{edge}><year>{year_str}</year><month>{default_month}</month>"
+                f"<day>00</day><week>-1</week>"
+                f"<hour>{default_hour}</hour><minute>00</minute></{edge}>"
+            )
+        year = (general_root.findtext(f".//dstset/{edge}/year") or year_str).strip()
+        month = (general_root.findtext(f".//dstset/{edge}/month") or default_month).strip()
+        day = (general_root.findtext(f".//dstset/{edge}/day") or "00").strip()
+        week = (general_root.findtext(f".//dstset/{edge}/week") or "-1").strip()
+        hour = (general_root.findtext(f".//dstset/{edge}/hour") or default_hour).strip()
+        minute = (general_root.findtext(f".//dstset/{edge}/minute") or "00").strip()
+        return (
+            f"<{edge}><year>{html.escape(year)}</year><month>{html.escape(month)}</month>"
+            f"<day>{html.escape(day)}</day><week>{html.escape(week)}</week>"
+            f"<hour>{html.escape(hour)}</hour><minute>{html.escape(minute)}</minute></{edge}>"
+        )
+
+    dst_str = "true" if target_dst else "false"
+    return (
+        f"<system><general>"
+        f"<timezone>{html.escape(tz_label)}</timezone>"
+        f"<datetime>{html.escape(dt_label)}</datetime>"
+        f"<datesplit><value>{html.escape(datesplit)}</value></datesplit>"
+        f"<dateformat><value>{html.escape(dateformat)}</value></dateformat>"
+        f"<timeformat><value>{html.escape(timeformat)}</value></timeformat>"
+        f"<dstset><enabled>{dst_str}</enabled><type><value>{html.escape(dst_type)}</value></type>"
+        f"{dst_edge('start', '03', '02')}{dst_edge('end', '10', '03')}</dstset>"
+        f"</general></system>"
+    )
+
+
+def tdk_configure_ntp(ip: str, user: str, password: str, *, enable: bool,
+                      server: str | None = None, interval_minutes: int | None = None) -> None:
+    ntp_root = tdk_send_command(ip, user, password, "get.network.ntp", timeout=6)
+    current_server = (ntp_root.findtext(".//ntp/server") if ntp_root is not None else None) or "pool.ntp.org"
+    current_port = (ntp_root.findtext(".//ntp/port") if ntp_root is not None else None) or "123"
+    current_interval = (ntp_root.findtext(".//ntp/updatetime") if ntp_root is not None else None) or "10"
+    chosen_server = (server or "").strip() or current_server.strip() or "pool.ntp.org"
+    chosen_port = current_port.strip() if current_port.strip().isdigit() else "123"
+    if interval_minutes is not None:
+        chosen_interval = str(max(1, min(1440, int(interval_minutes))))
+    else:
+        chosen_interval = current_interval.strip() if current_interval.strip().isdigit() else "10"
+    payload = (
+        f"<network><ntp>"
+        f"<enable>{'true' if enable else 'false'}</enable>"
+        f"<server>{html.escape(chosen_server)}</server>"
+        f"<port>{chosen_port}</port>"
+        f"<updatetime>{chosen_interval}</updatetime>"
+        f"</ntp></network>"
+    )
+    tdk_send_command(ip, user, password, "set.network.ntp", payload, timeout=6)
+
+
+def tdk_read_recorder_time(ip: str, port: int, user: str, password: str,
+                           include_ntp: bool = False) -> dict | None:
+    root = tdk_send_command(ip, user, password, "get.system.general", timeout=8)
+    if root is None:
+        return None
+    err = (root.findtext(".//error") or "").strip()
+    if err != "0":
+        raise RuntimeError(f"Rejestrator odrzucił odczyt czasu /tdkcgi (kod={err}).")
+    parsed = parse_tdk_datetime(root.findtext(".//datetime") or "")
+    if parsed is None:
+        raise RuntimeError("Rejestrator nie zwrócił poprawnego pola datetime w /tdkcgi.")
+    tz_value = (root.findtext(".//timezone") or "").strip()
+    dst_enabled = (root.findtext(".//dstset/enabled") or "").strip().lower() == "true"
+    info: dict = {
+        "recorder_local_time": parsed.isoformat(),
+        "timezone": tz_value,
+        "dst_enabled": dst_enabled,
+        "dst_supported": True,
+    }
+    if include_ntp:
+        ntp_root = tdk_send_command(ip, user, password, "get.network.ntp", timeout=5)
+        if ntp_root is not None and (ntp_root.findtext(".//error") or "").strip() == "0":
+            info["ntp_enabled"] = (ntp_root.findtext(".//ntp/enable") or "").strip().lower() == "true"
+            info["ntp_server"] = (ntp_root.findtext(".//ntp/server") or "").strip()
+    return enrich_device_time_info(info)
+
+
+def tdk_set_recorder_time(ip: str, port: int, user: str, password: str,
+                          value: datetime, settings: dict | None = None) -> dict | None:
+    started = time_module.monotonic()
+    general_root = tdk_send_command(ip, user, password, "get.system.general", timeout=8)
+    if general_root is None:
+        return None
+    err = (general_root.findtext(".//error") or "").strip()
+    if err != "0":
+        raise RuntimeError(f"Rejestrator odrzucił dostęp do konfiguracji czasu (kod={err}).")
+
+    cfg = settings or {}
+    source_mode = cfg.get("source")
+    desired_dst: bool | None = cfg.get("dst_enabled") if "dst_enabled" in cfg else None
+    override_minutes = parse_gmt_offset_minutes(cfg.get("timezone_offset", ""))
+    explicit_wall: datetime | None = cfg.get("wall_datetime")
+
+    if source_mode == "manual":
+        tdk_configure_ntp(ip, user, password, enable=False)
+    elif source_mode == "ntp" and cfg.get("ntp_server", "").strip():
+        tdk_configure_ntp(
+            ip, user, password, enable=True,
+            server=cfg["ntp_server"].strip(),
+            interval_minutes=cfg.get("interval_minutes"),
+        )
+
+    def attempt_write(force_full: bool) -> tuple[bool, dict | None]:
+        elapsed = timedelta(seconds=time_module.monotonic() - started)
+        effective = value + elapsed
+        local_dt = effective.astimezone(app_timezone())
+        if override_minutes is not None:
+            tz_label = format_gmt_offset(override_minutes)
+            if explicit_wall is not None:
+                wall_dt = explicit_wall + elapsed
+            elif desired_dst and override_minutes == standard_offset_minutes(local_dt):
+                wall_dt = local_dt.replace(tzinfo=None)
+            else:
+                wall_dt = effective.astimezone(timezone(timedelta(minutes=override_minutes))).replace(tzinfo=None)
+        else:
+            if desired_dst:
+                tz_label = format_gmt_offset(standard_offset_minutes(local_dt))
+            else:
+                tz_label = tdk_timezone_label(local_dt)
+            wall_dt = (explicit_wall + elapsed) if explicit_wall is not None else local_dt.replace(tzinfo=None)
+
+        dt_label = wall_dt.strftime("%Y-%m-%dt%H:%M:%Sz")
+        xml_body = build_tdk_time_payload(
+            general_root, tz_label, dt_label,
+            dst_enabled=desired_dst, force_full=force_full, target_year=wall_dt.year,
+        )
+        resp = tdk_send_command(ip, user, password, "set.system.general", xml_body, timeout=8)
+        if resp is None or (resp.findtext(".//error") or "").strip() != "0":
+            return False, None
+        verified = tdk_read_recorder_time(ip, port, user, password)
+        if not verified:
+            return False, None
+
+        def matches(readback: dict) -> bool:
+            actual_dt = datetime.fromisoformat(readback["recorder_local_time"])
+            expected_dt = wall_dt.replace(microsecond=0)
+            tz_ok = readback.get("timezone", "").lower() == tz_label.lower()
+            clock_ok = abs((actual_dt - expected_dt).total_seconds()) <= 120
+            dst_ok = True if desired_dst is None else (bool(readback.get("dst_enabled")) == bool(desired_dst))
+            return tz_ok and clock_ok and dst_ok
+
+        if not matches(verified):
+            # Newer R008.40xx firmware commits dstset/clock asynchronously (~300-600 ms).
+            time_module.sleep(0.6)
+            rechecked = tdk_read_recorder_time(ip, port, user, password)
+            if rechecked:
+                verified = rechecked
+        return matches(verified), verified
+
+    ok, verified = attempt_write(force_full=False)
+    if not ok:
+        # Force-override path: disable internal NTP lock and enforce full DST/general schema.
+        tdk_configure_ntp(ip, user, password, enable=False)
+        ok, verified = attempt_write(force_full=True)
+        if not ok:
+            raise RuntimeError("Rejestrator nie potwierdził zmiany czasu po wymuszeniu zapisu.")
+    return verified
+
+
+def hikvision_read_recorder_time(ip: str, user: str, password: str) -> dict | None:
+    payload = hikvision_isapi_get(ip, user, password, "/ISAPI/System/time", timeout=6)
+    if not payload:
+        return None
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return None
+    if xml_local_name(root) != "Time":
+        return None
+    local_time = xml_descendant_text(root, "localTime")
+    if not local_time:
+        return None
+    tz_text = xml_descendant_text(root, "timeZone")
+    time_mode = xml_descendant_text(root, "timeMode")
+    return enrich_device_time_info({
+        "recorder_local_time": local_time,
+        "timezone": tz_text,
+        "time_mode": time_mode,
+        "dst_enabled": "dst" in tz_text.lower(),
+        "dst_supported": True,
+        "ntp_enabled": time_mode.strip().lower() == "ntp",
+    })
+
+
+def hikvision_set_recorder_time(ip: str, user: str, password: str, value: datetime,
+                                settings: dict | None = None) -> dict | None:
+    current = hikvision_read_recorder_time(ip, user, password)
+    if current is None:
+        return None
+    cfg = settings or {}
+    dst_enabled = bool(cfg.get("dst_enabled", False))
+    override_minutes = parse_gmt_offset_minutes(cfg.get("timezone_offset", ""))
+    explicit_wall: datetime | None = cfg.get("wall_datetime")
+    local_dt = value.astimezone(app_timezone()).replace(microsecond=0)
+    if override_minutes is not None:
+        tz_label = hikvision_timezone_for_minutes(override_minutes, dst_enabled=dst_enabled)
+        if explicit_wall is not None:
+            effective_offset = override_minutes + (60 if dst_enabled and bool(local_dt.dst()) else 0)
+            local_dt = explicit_wall.replace(microsecond=0, tzinfo=timezone(timedelta(minutes=effective_offset)))
+    else:
+        tz_label = hikvision_timezone_label(local_dt, dst_enabled=dst_enabled)
+        if explicit_wall is not None:
+            local_dt = explicit_wall.replace(microsecond=0, tzinfo=app_timezone())
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Time version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+        "<timeMode>manual</timeMode>"
+        f"<localTime>{html.escape(local_dt.isoformat())}</localTime>"
+        f"<timeZone>{html.escape(tz_label)}</timeZone>"
+        "</Time>"
+    ).encode("utf-8")
+    resp = hikvision_isapi_post(ip, user, password, "/ISAPI/System/time", body, timeout=8, method="PUT")
+    if not resp:
+        raise RuntimeError("Rejestrator Hikvision odrzucił zapis czasu ISAPI.")
+    verified = hikvision_read_recorder_time(ip, user, password)
+    if not verified:
+        raise RuntimeError("Nie udało się zweryfikować czasu Hikvision ISAPI po zapisie.")
+    actual_dt = hikvision_datetime(verified["recorder_local_time"])
+    if actual_dt is None or abs((actual_dt - local_dt.replace(tzinfo=None)).total_seconds()) > 120:
+        raise RuntimeError("Rejestrator Hikvision nie zaktualizował zegara do wskazanego czasu.")
+    return verified
+
+
+def xm_read_recorder_time(ip: str, port: int, user: str, password: str) -> dict:
+    cam = SafeDVRIPCam(ip, user=user, password=password, port=port)
+    try:
+        ok, msg = cam.safe_login()
+        if not ok:
+            raise RuntimeError(msg)
+        dt = cam.get_time()
+        return enrich_device_time_info({"recorder_local_time": dt.isoformat(), "dst_supported": False})
+    finally:
+        try:
+            cam.close()
+        except Exception:
+            pass
+
+
+def xm_set_recorder_time(ip: str, port: int, user: str, password: str, value: datetime,
+                         settings: dict | None = None) -> dict:
+    explicit_wall: datetime | None = (settings or {}).get("wall_datetime")
+    local_dt = (explicit_wall.replace(microsecond=0) if explicit_wall is not None
+                else value.astimezone(app_timezone()).replace(tzinfo=None, microsecond=0))
+    cam = SafeDVRIPCam(ip, user=user, password=password, port=port)
+    try:
+        ok, msg = cam.safe_login()
+        if not ok:
+            raise RuntimeError(msg)
+        cam.set_time(local_dt)
+        actual_dt = cam.get_time()
+    finally:
+        try:
+            cam.close()
+        except Exception:
+            pass
+    if abs((actual_dt - local_dt).total_seconds()) > 120:
+        raise RuntimeError("Rejestrator NETIP nie potwierdził zmiany czasu.")
+    return enrich_device_time_info({"recorder_local_time": actual_dt.isoformat(), "dst_supported": False})
+
+
+def read_nvr_device_time(ip: str, port: int, user: str, password: str,
+                         include_ntp: bool = False) -> tuple[str, dict]:
+    if is_hikvision_nvr(ip, user, password):
+        hik = hikvision_read_recorder_time(ip, user, password)
+        if hik is not None:
+            return "Hikvision ISAPI", hik
+    tdk = tdk_read_recorder_time(ip, port, user, password, include_ntp=include_ntp)
+    if tdk is not None:
+        return "Qualvision /tdkcgi", tdk
+    hik = hikvision_read_recorder_time(ip, user, password)
+    if hik is not None:
+        return "Hikvision ISAPI", hik
+    try:
+        from tools.inspect_recorder_config import read_time
+        return "natywny protokół rejestratora", enrich_device_time_info(read_time(ip, port, user, password))
+    except Exception:
+        return "XM NETIP", xm_read_recorder_time(ip, port, user, password)
+
+
+def set_nvr_device_time(ip: str, port: int, user: str, password: str,
+                        value: datetime, settings: dict | None = None) -> tuple[str, dict]:
+    if is_hikvision_nvr(ip, user, password):
+        hik = hikvision_set_recorder_time(ip, user, password, value, settings=settings)
+        if hik is not None:
+            return "Hikvision ISAPI", hik
+    tdk = tdk_set_recorder_time(ip, port, user, password, value, settings=settings)
+    if tdk is not None:
+        return "Qualvision /tdkcgi", tdk
+    hik = hikvision_set_recorder_time(ip, user, password, value, settings=settings)
+    if hik is not None:
+        return "Hikvision ISAPI", hik
+    return "XM NETIP", xm_set_recorder_time(ip, port, user, password, value, settings=settings)
+
+
 def device_time(device_type: Literal["nvr", "camera"], device_id: int) -> dict:
     conn = sqlite3.connect("data/dvrs.db")
     try:
@@ -1993,8 +2540,8 @@ def device_time(device_type: Literal["nvr", "camera"], device_id: int) -> dict:
     try:
         if device_type == "camera":
             return {"source": "ONVIF", "time": onvif_read_device_time(ip, user, password)}
-        from tools.inspect_recorder_config import read_time
-        return {"source": "natywny protokół rejestratora", "time": read_time(ip, port, user, password)}
+        protocol_source, info = read_nvr_device_time(ip, port, user, password, include_ntp=True)
+        return {"source": protocol_source, "time": info}
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Nie udało się odczytać czasu urządzenia.") from exc
 
@@ -2004,42 +2551,125 @@ def get_device_time(device_type: Literal["nvr", "camera"], device_id: int):
     return device_time(device_type, device_id)
 
 
+def parse_manual_date_and_clock(manual_date: str, manual_clock: str, manual_time: str = "") -> datetime:
+    date_part = (manual_date or "").strip()
+    clock_part = (manual_clock or "").strip()
+    if date_part and clock_part:
+        if len(clock_part.split(":")) == 2:
+            clock_part += ":00"
+        return datetime.fromisoformat(f"{date_part}T{clock_part}").replace(tzinfo=None, microsecond=0)
+    if date_part and not clock_part:
+        now_clock = datetime.now(app_timezone()).strftime("%H:%M:%S")
+        return datetime.fromisoformat(f"{date_part}T{now_clock}").replace(tzinfo=None, microsecond=0)
+    if clock_part and not date_part:
+        if len(clock_part.split(":")) == 2:
+            clock_part += ":00"
+        today_date = datetime.now(app_timezone()).strftime("%Y-%m-%d")
+        return datetime.fromisoformat(f"{today_date}T{clock_part}").replace(tzinfo=None, microsecond=0)
+    raw = (manual_time or "").strip()
+    if raw:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(app_timezone())
+        return parsed.replace(tzinfo=None, microsecond=0)
+    raise ValueError("Podaj ręcznie ustawianą datę i/lub godzinę.")
+
+
 @app.post("/api/devices/{device_type}/{device_id}/time/sync")
-def sync_device_time(device_type: Literal["nvr", "camera"], device_id: int):
-    if device_type != "camera":
-        raise HTTPException(status_code=501, detail="Zapis czasu rejestratora wymaga jeszcze potwierdzenia natywnej komendy urządzenia.")
+def sync_device_time(device_type: Literal["nvr", "camera"], device_id: int,
+                     payload: DeviceTimeSyncRequest | None = Body(default=None)):
     conn = sqlite3.connect("data/dvrs.db")
     try:
-        row = conn.execute("SELECT ip, user, password FROM cameras WHERE id = ?", (device_id,)).fetchone()
+        table = "cameras" if device_type == "camera" else "dvrs"
+        row = conn.execute(f"SELECT ip, port, user, password FROM {table} WHERE id = ?", (device_id,)).fetchone()
     finally:
         conn.close()
     if not row:
-        raise HTTPException(status_code=404, detail="Nie znaleziono kamery.")
-    ip, user, password = row
+        label = "kamery" if device_type == "camera" else "rejestratora"
+        raise HTTPException(status_code=404, detail=f"Nie znaleziono {label}.")
+    ip, port, user, password = row
+
+    saved_settings = load_time_sync_settings()
+    req = payload or DeviceTimeSyncRequest()
+    dst_enabled = saved_settings["dst_enabled"] if req.dst_enabled is None else bool(req.dst_enabled)
+    tz_offset = (req.timezone_offset or "").strip()
+    override_minutes = parse_gmt_offset_minutes(tz_offset)
+
+    effective_settings: dict = {
+        **saved_settings,
+        "dst_enabled": dst_enabled,
+        "timezone_offset": tz_offset,
+    }
+
     try:
-        return {"status": "ok", "source": "czas aplikacji", "time": onvif_set_device_time(ip, user, password, datetime.now(timezone.utc))}
+        if req.mode == "manual":
+            wall_dt = parse_manual_date_and_clock(req.manual_date, req.manual_clock, req.manual_time)
+            effective_settings["source"] = "manual"
+            effective_settings["wall_datetime"] = wall_dt
+            if override_minutes is not None and not (dst_enabled and override_minutes == 60):
+                target_time = wall_dt.replace(tzinfo=timezone(timedelta(minutes=override_minutes))).astimezone(timezone.utc)
+            else:
+                target_time = wall_dt.replace(tzinfo=app_timezone()).astimezone(timezone.utc)
+        elif req.mode == "ntp":
+            server = req.ntp_server.strip() or saved_settings["ntp_server"]
+            effective_settings["source"] = "ntp"
+            effective_settings["ntp_server"] = server
+            target_time = resolve_time_source(effective_settings)
+        elif req.mode == "container":
+            effective_settings["source"] = "container"
+            target_time = datetime.now(timezone.utc)
+        else:
+            # mode == "auto": follow configured non-manual source, falling back to container clock
+            if saved_settings["source"] == "ntp" and saved_settings["ntp_server"].strip():
+                effective_settings["source"] = "ntp"
+                target_time = resolve_time_source(effective_settings)
+            else:
+                effective_settings["source"] = "container"
+                target_time = datetime.now(timezone.utc)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=502, detail="Nie udało się pobrać czasu z serwera NTP.") from exc
+
+    if device_type == "camera":
+        try:
+            cam_tz = (posix_timezone_for_minutes(override_minutes, dst_enabled=dst_enabled)
+                      if override_minutes is not None else None)
+            info = onvif_set_device_time(
+                ip, user, password, target_time, timezone_name=cam_tz, dst_enabled=dst_enabled
+            )
+            return {"status": "ok", "source": "ONVIF", "mode": effective_settings["source"], "time": info}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Kamera nie przyjęła ustawienia czasu ONVIF.") from exc
+    try:
+        protocol_source, info = set_nvr_device_time(
+            ip, port, user, password, target_time, settings=effective_settings
+        )
+        return {"status": "ok", "source": protocol_source, "mode": effective_settings["source"], "time": info}
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Kamera nie przyjęła ustawienia czasu ONVIF.") from exc
+        raise HTTPException(status_code=502, detail=f"Rejestrator nie przyjął ustawienia czasu ({exc}).") from exc
 
 
 def load_time_sync_settings() -> dict:
     conn = sqlite3.connect("data/dvrs.db")
     try:
         row = conn.execute("""SELECT source, ntp_server, manual_time, interval_minutes,
-                              target_keys, enabled, last_run_at
+                              target_keys, enabled, last_run_at, dst_enabled
                            FROM time_sync_settings WHERE id = 1""").fetchone()
     finally:
         conn.close()
     if not row:
         return {"source": "container", "ntp_server": "pool.ntp.org", "manual_time": "",
-                "interval_minutes": 10, "target_keys": [], "enabled": True, "last_run_at": 0}
+                "interval_minutes": 10, "target_keys": [], "enabled": True,
+                "last_run_at": 0, "dst_enabled": True}
     try:
         targets = json.loads(row[4])
     except (TypeError, json.JSONDecodeError):
         targets = []
     return {"source": row[0], "ntp_server": row[1], "manual_time": row[2],
             "interval_minutes": row[3], "target_keys": targets if isinstance(targets, list) else [],
-            "enabled": bool(row[5]), "last_run_at": row[6]}
+            "enabled": bool(row[5]), "last_run_at": row[6],
+            "dst_enabled": True if row[7] is None else bool(row[7])}
 
 
 def resolve_time_source(settings: dict) -> datetime:
@@ -2053,7 +2683,7 @@ def resolve_time_source(settings: dict) -> datetime:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             # The settings form expresses manual time in the operator's local time.
-            parsed = parsed.astimezone()
+            parsed = parsed.replace(tzinfo=app_timezone())
         return parsed.astimezone(timezone.utc)
     if source == "ntp":
         server = settings["ntp_server"].strip()
@@ -2085,17 +2715,30 @@ def selected_time_sync_devices(target_keys: list[str]) -> list[tuple[str, int, s
 def run_time_sync(settings: dict | None = None) -> dict:
     settings = settings or load_time_sync_settings()
     source_time = resolve_time_source(settings)
+    resolved_at = time_module.monotonic()
+    dst_enabled = bool(settings.get("dst_enabled", True))
     devices = selected_time_sync_devices(settings["target_keys"])
     results = []
-    for index, (device_type, device_id, name, ip, _port, user, password) in enumerate(devices):
+    for index, (device_type, device_id, name, ip, port, user, password) in enumerate(devices):
+        current_target_time = source_time + timedelta(seconds=time_module.monotonic() - resolved_at)
         if device_type != "camera":
-            results.append({"key": f"{device_type}:{device_id}", "name": name, "ip": ip,
-                            "status": "unsupported", "detail": "Brak potwierdzonej natywnej komendy zapisu czasu rejestratora."})
+            try:
+                protocol_source, set_time = set_nvr_device_time(
+                    ip, port, user, password, current_target_time, settings=settings
+                )
+                results.append({"key": f"{device_type}:{device_id}", "name": name, "ip": ip,
+                                "status": "ok", "protocol": protocol_source, "time": set_time})
+            except Exception as exc:
+                logging.warning("Time sync failed for NVR %s (%s): %s", name, ip, exc)
+                results.append({"key": f"{device_type}:{device_id}", "name": name, "ip": ip,
+                                "status": "error", "detail": str(exc) or "Rejestrator nie przyjął ustawienia czasu."})
         else:
             try:
-                set_time = onvif_set_device_time(ip, user, password, source_time)
+                set_time = onvif_set_device_time(
+                    ip, user, password, current_target_time, dst_enabled=dst_enabled
+                )
                 results.append({"key": f"camera:{device_id}", "name": name, "ip": ip,
-                                "status": "ok", "time": set_time})
+                                "status": "ok", "protocol": "ONVIF", "time": set_time})
             except Exception as exc:
                 logging.warning("Time sync failed for camera %s (%s): %s", name, ip, exc)
                 results.append({"key": f"camera:{device_id}", "name": name, "ip": ip,
@@ -2110,7 +2753,8 @@ def run_time_sync(settings: dict | None = None) -> dict:
         conn.commit()
     finally:
         conn.close()
-    return {"source": settings["source"], "time": source_time.isoformat(), "results": results}
+    return {"source": settings["source"], "dst_enabled": dst_enabled,
+            "time": source_time.isoformat(), "results": results}
 
 
 async def time_sync_scheduler():
@@ -2118,13 +2762,75 @@ async def time_sync_scheduler():
         try:
             settings = load_time_sync_settings()
             due = time_module.time() - float(settings["last_run_at"]) >= max(1, settings["interval_minutes"]) * 60
-            if settings["enabled"] and due:
+            # Periodic background updates only run for live clock sources (container / NTP),
+            # never repeatedly resetting devices to a static manual timestamp.
+            if settings["enabled"] and settings["source"] != "manual" and due:
                 await asyncio.to_thread(run_time_sync, settings)
         except asyncio.CancelledError:
             raise
         except Exception:
             logging.exception("Automatyczna synchronizacja czasu nie powiodła się")
         await asyncio.sleep(15)
+
+
+@app.get("/api/time-sync/source-preview")
+def preview_time_source(source: Literal["container", "ntp"] = "container", ntp_server: str = ""):
+    settings = load_time_sync_settings()
+    probe = {**settings, "source": source}
+    if ntp_server.strip():
+        probe["ntp_server"] = ntp_server.strip()
+    try:
+        utc_dt = resolve_time_source(probe)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=502, detail="Nie udało się pobrać czasu ze wskazanego serwera NTP.") from exc
+    local_dt = utc_dt.astimezone(app_timezone()).replace(microsecond=0)
+    return {
+        "source": source,
+        "ntp_server": probe["ntp_server"] if source == "ntp" else "",
+        "utc_time": utc_dt.replace(microsecond=0).isoformat(),
+        "local_time": local_dt.isoformat(),
+        "date": local_dt.strftime("%Y-%m-%d"),
+        "clock": local_dt.strftime("%H:%M:%S"),
+        "timezone": tdk_timezone_label(local_dt).upper(),
+        "dst_active_now": bool(local_dt.dst()),
+    }
+
+
+@app.get("/api/time-sync/devices")
+def list_devices_time_status():
+    devices = selected_time_sync_devices([])
+    ref_utc = datetime.now(timezone.utc)
+    ref_local = ref_utc.astimezone(app_timezone()).replace(microsecond=0)
+
+    def probe_one(item: tuple[str, int, str, str, int, str, str]) -> dict:
+        device_type, device_id, name, ip, port, user, password = item
+        base = {"key": f"{device_type}:{device_id}", "type": device_type, "id": device_id,
+                "name": name, "ip": ip, "port": port}
+        try:
+            if device_type == "camera":
+                info = onvif_read_device_time(ip, user, password)
+                return {**base, "status": "ok", "protocol": "ONVIF", "time": info}
+            protocol_source, info = read_nvr_device_time(ip, port, user, password, include_ntp=True)
+            return {**base, "status": "ok", "protocol": protocol_source, "time": info}
+        except Exception as exc:
+            return {**base, "status": "error", "detail": str(exc) or "Brak odpowiedzi zegara."}
+
+    ordered: list[dict] = []
+    if devices:
+        with ThreadPoolExecutor(max_workers=min(8, len(devices))) as pool:
+            ordered = list(pool.map(probe_one, devices))
+    return {
+        "reference": {
+            "date": ref_local.strftime("%Y-%m-%d"),
+            "clock": ref_local.strftime("%H:%M:%S"),
+            "local_time": ref_local.isoformat(),
+            "timezone": tdk_timezone_label(ref_local).upper(),
+            "dst_active_now": bool(ref_local.dst()),
+        },
+        "devices": ordered,
+    }
 
 
 @app.get("/api/time-sync/settings")
@@ -2147,9 +2853,10 @@ def update_time_sync_settings(update: TimeSyncSettings):
     try:
         conn.execute("""UPDATE time_sync_settings
                         SET source = ?, ntp_server = ?, manual_time = ?, interval_minutes = ?,
-                            target_keys = ?, enabled = ? WHERE id = 1""",
+                            target_keys = ?, enabled = ?, dst_enabled = ? WHERE id = 1""",
                      (settings["source"], settings["ntp_server"], settings["manual_time"],
-                      settings["interval_minutes"], json.dumps(settings["target_keys"]), int(settings["enabled"])))
+                      settings["interval_minutes"], json.dumps(settings["target_keys"]),
+                      int(settings["enabled"]), int(settings["dst_enabled"])))
         conn.commit()
     finally:
         conn.close()
@@ -2243,12 +2950,928 @@ def delete_dvr(dvr_id: int):
         if not exists:
             raise HTTPException(status_code=404, detail="Nie znaleziono rejestratora.")
         conn.execute("DELETE FROM device_category_items WHERE device_type = 'nvr' AND device_id = ?", (dvr_id,))
+        conn.execute("DELETE FROM nvr_channel_credentials WHERE dvr_id = ?", (dvr_id,))
         conn.execute("DELETE FROM channels WHERE dvr_id = ?", (dvr_id,))
         conn.execute("DELETE FROM dvrs WHERE id = ?", (dvr_id,))
         conn.commit()
     finally:
         conn.close()
+    invalidate_nvr_channel_streams(dvr_id)
     return {"status": "success", "deleted_id": dvr_id, "type": "nvr"}
+
+
+def _load_dvr_row(dvr_id: int) -> tuple[str, str, int, str, str]:
+    conn = sqlite3.connect("data/dvrs.db")
+    try:
+        row = conn.execute("SELECT name, ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Nie znaleziono rejestratora.")
+    return row
+
+
+def _stored_channel_names(dvr_id: int) -> dict[int, str]:
+    conn = sqlite3.connect("data/dvrs.db")
+    try:
+        rows = conn.execute("SELECT channel_number, name FROM channels WHERE dvr_id = ?", (dvr_id,)).fetchall()
+    finally:
+        conn.close()
+    return {int(ch): (name or "") for ch, name in rows}
+
+
+def _persist_channel_name(dvr_id: int, channel_number: int, name: str) -> None:
+    conn = sqlite3.connect("data/dvrs.db")
+    try:
+        existing = conn.execute(
+            "SELECT 1 FROM channels WHERE dvr_id = ? AND channel_number = ?",
+            (dvr_id, channel_number),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE channels SET name = ? WHERE dvr_id = ? AND channel_number = ?",
+                (name, dvr_id, channel_number),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO channels (dvr_id, channel_number, name) VALUES (?, ?, ?)",
+                (dvr_id, channel_number, name),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _save_channel_password_override(dvr_id: int, channel_number: int, password: str | None) -> None:
+    conn = sqlite3.connect("data/dvrs.db")
+    try:
+        if password is None:
+            conn.execute(
+                "DELETE FROM nvr_channel_credentials WHERE dvr_id = ? AND channel_number = ?",
+                (dvr_id, channel_number),
+            )
+        elif password:
+            conn.execute(
+                """INSERT INTO nvr_channel_credentials (dvr_id, channel_number, password)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(dvr_id, channel_number) DO UPDATE SET password = excluded.password""",
+                (dvr_id, channel_number, password),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def tdk_encode_channel_password_tag(nvr_ip: str, nvr_user: str, nvr_password: str,
+                                    new_cam_password: str) -> str:
+    """Encode a newly supplied camera password for set.channelmanagement.config."""
+    if not new_cam_password:
+        return ""
+    sec_root = tdk_send_command(nvr_ip, nvr_user, nvr_password, "g.secure.ability", timeout=6)
+    if sec_root is not None and (sec_root.findtext(".//error") or "").strip() == "0":
+        version_text = (sec_root.findtext(".//version") or "0").strip()
+        salt = (sec_root.findtext(".//salt") or "").strip()
+        try:
+            sec_version = int(version_text)
+        except ValueError:
+            sec_version = 0
+        if sec_version >= 1 and salt:
+            key_hex = hashlib.sha256(f"{nvr_user}:{salt}:{nvr_password}".encode("utf-8")).hexdigest()
+            encrypted = tdk_aes_encrypt_with_key(new_cam_password, key_hex)
+            return f"<password>{html.escape(encrypted)}</password>"
+    return f"<password>{html.escape(new_cam_password)}</password>"
+
+
+def tdk_fetch_live_channel_names(ip: str, user: str, password: str) -> dict[int, str]:
+    names: dict[int, str] = {}
+    root = tdk_send_command(ip, user, password, "g.enc.chname", timeout=8)
+    if root is not None and (root.findtext(".//error") or "").strip() == "0":
+        for idx, ch_el in enumerate(root.findall(".//ch")):
+            id_text = (ch_el.findtext("id") or "").strip()
+            ch_num = int(id_text) if id_text.isdigit() else (idx + 1)
+            names[ch_num] = (ch_el.findtext("name") or "").strip()
+        if names:
+            return names
+    alt = tdk_send_command(ip, user, password, "get.encode.channelname", timeout=8)
+    if alt is not None and (alt.findtext(".//error") or "").strip() == "0":
+        for idx, ch_el in enumerate(alt.findall(".//channel")):
+            id_text = (ch_el.findtext("id") or "").strip()
+            ch_num = int(id_text) if id_text.isdigit() else (idx + 1)
+            names[ch_num] = (ch_el.findtext("name") or "").strip()
+    return names
+
+
+def tdk_read_channel_osd(ip: str, user: str, password: str,
+                         channel_number: int) -> tuple[ET.Element | None, dict]:
+    root = tdk_send_command(ip, user, password, "get.encode.osd", f"<channel>{channel_number}</channel>", timeout=10)
+    ch_el = None
+    if root is not None and (root.findtext(".//error") or "").strip() == "0":
+        ch_el = next(
+            (c for c in root.findall(".//channel") if (c.findtext("id") or "").strip() == str(channel_number)),
+            None,
+        )
+    if ch_el is None:
+        all_root = tdk_send_command(ip, user, password, "get.encode.osd", "", timeout=12)
+        if all_root is not None and (all_root.findtext(".//error") or "").strip() == "0":
+            ch_el = next(
+                (c for c in all_root.findall(".//channel") if (c.findtext("id") or "").strip() == str(channel_number)),
+                None,
+            )
+    if ch_el is None:
+        return None, {"osd_supported": False, "osd_show_time": None, "osd_show_name": None}
+    time_en = (ch_el.findtext(".//timeosd/enable") or "").strip().lower() == "true"
+    name_en = (ch_el.findtext(".//channelosd/enable") or "").strip().lower() == "true"
+    return ch_el, {
+        "osd_supported": True,
+        "osd_show_time": time_en,
+        "osd_show_name": name_en,
+    }
+
+
+def _tdk_pos_xml(osd_section: ET.Element | None) -> str:
+    if osd_section is None:
+        return ""
+    if (osd_section.findtext("preview") or "").strip().lower() != "true":
+        return ""
+    pos = osd_section.find("pos")
+    if pos is None:
+        return ""
+    left = (pos.findtext("left/value") or "0").strip()
+    top = (pos.findtext("top/value") or "0").strip()
+    right = (pos.findtext("right/value") or "0").strip()
+    bottom = (pos.findtext("bottom/value") or "0").strip()
+    return (
+        f"<pos><left><value>{html.escape(left)}</value></left>"
+        f"<top><value>{html.escape(top)}</value></top>"
+        f"<right><value>{html.escape(right)}</value></right>"
+        f"<bottom><value>{html.escape(bottom)}</value></bottom></pos>"
+    )
+
+
+def tdk_write_channel_osd(ip: str, user: str, password: str, channel_number: int,
+                          show_time: bool | None, show_name: bool | None) -> dict:
+    ch_el, current = tdk_read_channel_osd(ip, user, password, channel_number)
+    if ch_el is None or not current["osd_supported"]:
+        raise RuntimeError("Rejestrator nie udostępnił konfiguracji OSD dla wybranego kanału.")
+    target_time = current["osd_show_time"] if show_time is None else bool(show_time)
+    target_name = current["osd_show_name"] if show_name is None else bool(show_name)
+
+    time_sec = ch_el.find(".//timeosd")
+    chan_sec = ch_el.find(".//channelosd")
+    time_size = (time_sec.findtext("size") or "").strip() if time_sec is not None else ""
+    chan_size = (chan_sec.findtext("size") or "").strip() if chan_sec is not None else ""
+
+    parts = [f"<channel><id>{channel_number}</id><osd>"]
+    parts.append("<timeosd>")
+    parts.append(_tdk_pos_xml(time_sec))
+    parts.append(f"<enable>{'true' if target_time else 'false'}</enable>")
+    if time_size:
+        parts.append(f"<size>{html.escape(time_size)}</size>")
+    parts.append("</timeosd>")
+
+    parts.append("<channelosd>")
+    parts.append(_tdk_pos_xml(chan_sec))
+    parts.append(f"<enable>{'true' if target_name else 'false'}</enable>")
+    if chan_size:
+        parts.append(f"<size>{html.escape(chan_size)}</size>")
+    parts.append("</channelosd>")
+
+    model_sec = ch_el.find(".//modelosd")
+    if model_sec is not None:
+        m_en = (model_sec.findtext("enable") or "false").strip().lower()
+        m_left = (model_sec.findtext("pos/left/value") or "0").strip()
+        m_top = (model_sec.findtext("pos/top/value") or "0").strip()
+        m_right = (model_sec.findtext("pos/right/value") or "0").strip()
+        m_bottom = (model_sec.findtext("pos/bottom/value") or "0").strip()
+        parts.append(
+            f"<modelosd><pos><left><value>{html.escape(m_left)}</value></left>"
+            f"<top><value>{html.escape(m_top)}</value></top>"
+            f"<right><value>{html.escape(m_right)}</value></right>"
+            f"<bottom><value>{html.escape(m_bottom)}</value></bottom></pos>"
+            f"<enable>{html.escape(m_en)}</enable></modelosd>"
+        )
+
+    overlay_sec = ch_el.find(".//osdoverlay")
+    if overlay_sec is not None:
+        parts.append(ET.tostring(overlay_sec, encoding="unicode"))
+
+    parts.append("</osd></channel>")
+    payload = "".join(parts)
+    resp = tdk_send_command(ip, user, password, "set.encode.osd", payload, timeout=10)
+    if resp is None or (resp.findtext(".//error") or "").strip() != "0":
+        err = resp.findtext(".//error") if resp is not None else "brak odpowiedzi"
+        raise RuntimeError(f"Rejestrator odrzucił zapis ustawień OSD (kod={err}).")
+    _, updated = tdk_read_channel_osd(ip, user, password, channel_number)
+    return updated
+
+
+def hikvision_read_channel_osd(ip: str, user: str, password: str, channel_number: int) -> dict:
+    payload = hikvision_isapi_get(
+        ip, user, password, f"/ISAPI/System/Video/inputs/channels/{channel_number}/overlays", timeout=6
+    )
+    if not payload:
+        return {"osd_supported": False, "osd_show_time": None, "osd_show_name": None}
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return {"osd_supported": False, "osd_show_time": None, "osd_show_name": None}
+    dt_node = next((el for el in root.iter() if xml_local_name(el) == "DateTimeOverlay"), None)
+    ch_node = next((el for el in root.iter() if xml_local_name(el) == "channelNameOverlay"), None)
+    if dt_node is None and ch_node is None:
+        return {"osd_supported": False, "osd_show_time": None, "osd_show_name": None}
+    show_time = xml_descendant_text(dt_node, "enabled").lower() == "true" if dt_node is not None else None
+    show_name = xml_descendant_text(ch_node, "enabled").lower() == "true" if ch_node is not None else None
+    return {"osd_supported": True, "osd_show_time": show_time, "osd_show_name": show_name}
+
+
+def hikvision_write_channel_osd(ip: str, user: str, password: str, channel_number: int,
+                                show_time: bool | None, show_name: bool | None) -> dict:
+    path = f"/ISAPI/System/Video/inputs/channels/{channel_number}/overlays"
+    payload = hikvision_isapi_get(ip, user, password, path, timeout=6)
+    if not payload:
+        raise RuntimeError("Rejestrator Hikvision nie udostępnił konfiguracji OSD kanału.")
+    root = ET.fromstring(payload)
+    for el in root.iter():
+        local = xml_local_name(el)
+        if local == "DateTimeOverlay" and show_time is not None:
+            for child in el:
+                if xml_local_name(child) == "enabled":
+                    child.text = "true" if show_time else "false"
+        elif local == "channelNameOverlay" and show_name is not None:
+            for child in el:
+                if xml_local_name(child) == "enabled":
+                    child.text = "true" if show_name else "false"
+    updated_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    resp = hikvision_isapi_post(ip, user, password, path, updated_bytes, timeout=8, method="PUT")
+    if not resp:
+        raise RuntimeError("Rejestrator Hikvision odrzucił zapis ustawień OSD.")
+    return hikvision_read_channel_osd(ip, user, password, channel_number)
+
+
+def list_nvr_managed_channels(dvr_id: int) -> dict:
+    dvr_name, nvr_ip, nvr_port, nvr_user, nvr_password = _load_dvr_row(dvr_id)
+    stored_names = _stored_channel_names(dvr_id)
+
+    if is_hikvision_nvr(nvr_ip, nvr_user, nvr_password):
+        raw = hikvision_isapi_get(nvr_ip, nvr_user, nvr_password, "/ISAPI/ContentMgmt/InputProxy/channels", timeout=8)
+        status_raw = hikvision_isapi_get(
+            nvr_ip, nvr_user, nvr_password, "/ISAPI/ContentMgmt/InputProxy/channels/status", timeout=6
+        )
+        online_by_id: dict[int, bool] = {}
+        if status_raw:
+            try:
+                st_root = ET.fromstring(status_raw)
+                for item in st_root.iter():
+                    if xml_local_name(item) == "InputProxyChannelStatus":
+                        cid = xml_descendant_text(item, "id")
+                        if cid.isdigit():
+                            online_by_id[int(cid)] = xml_descendant_text(item, "online").lower() == "true"
+            except ET.ParseError:
+                pass
+        channels: list[dict] = []
+        if raw:
+            root = ET.fromstring(raw)
+            for item in root.iter():
+                if xml_local_name(item) != "InputProxyChannel":
+                    continue
+                cid = xml_descendant_text(item, "id")
+                if not cid.isdigit():
+                    continue
+                ch_num = int(cid)
+                desc = next((c for c in item.iter() if xml_local_name(c) == "sourceInputPortDescriptor"), None)
+                cam_ip = xml_descendant_text(desc, "ipAddress") if desc is not None else ""
+                port_txt = xml_descendant_text(desc, "managePortNo") if desc is not None else "8000"
+                cam_user = xml_descendant_text(desc, "userName") if desc is not None else "admin"
+                proto = xml_descendant_text(desc, "proxyProtocol") if desc is not None else "HIKVISION"
+                ch_name = xml_descendant_text(item, "name") or stored_names.get(ch_num) or f"Kanał {ch_num}"
+                is_online = online_by_id.get(ch_num, bool(cam_ip))
+                channels.append({
+                    "channel_number": ch_num,
+                    "name": ch_name,
+                    "ip": cam_ip,
+                    "port": int(port_txt) if port_txt.isdigit() else 8000,
+                    "user": cam_user,
+                    "protocol": proto,
+                    "enabled": bool(cam_ip),
+                    "connected": is_online,
+                    "connection_state": "connected" if is_online else ("noconfig" if not cam_ip else "disconnected"),
+                    "timesync": True,
+                    "model": "",
+                    "main_resolution": "",
+                    "sub_resolution": "",
+                    "has_password": bool(cam_ip),
+                })
+        return {
+            "dvr_id": dvr_id,
+            "dvr_name": dvr_name,
+            "dvr_ip": nvr_ip,
+            "protocol_family": "hikvision",
+            "supported_protocols": ["HIKVISION", "ONVIF", "RTSP"],
+            "total_channels": len(channels),
+            "channels": sorted(channels, key=lambda c: c["channel_number"]),
+        }
+
+    cfg_root = tdk_send_command(nvr_ip, nvr_user, nvr_password, "get.channelmanagement.config", timeout=15)
+    if cfg_root is not None and (cfg_root.findtext(".//error") or "").strip() == "0":
+        live_names = tdk_fetch_live_channel_names(nvr_ip, nvr_user, nvr_password)
+        status_map = fetch_tdkcgi_channel_status(
+            NVR(name=dvr_name, ip=nvr_ip, port=nvr_port, user=nvr_user, password=nvr_password)
+        ) or {}
+        protocols_seen: list[str] = []
+        channels = []
+        for idx, ch_elem in enumerate(cfg_root.findall(".//channel")):
+            id_str = (ch_elem.findtext("id") or "").strip()
+            ch_num = int(id_str) if id_str.isdigit() else (idx + 1)
+            cfg = ch_elem.find("config")
+            if cfg is None:
+                continue
+            cam_ip = (cfg.findtext("ipaddress") or "").strip()
+            if cam_ip in ("0.0.0.0", "127.0.0.1"):
+                cam_ip = ""
+            port_str = (cfg.findtext("port") or "34567").strip()
+            cam_port = int(port_str) if port_str.isdigit() else 34567
+            cam_user = (cfg.findtext("username") or "").strip()
+            proto = (cfg.findtext("protocol") or "QUVII").strip()
+            if proto and proto not in protocols_seen:
+                protocols_seen.append(proto)
+            conn_state = (cfg.findtext("connection") or "").strip().lower()
+            is_connected = status_map.get(ch_num, conn_state == "connected")
+            if is_connected:
+                conn_state = "connected"
+            elif not cam_ip and not conn_state:
+                conn_state = "noconfig"
+            enabled_val = (cfg.findtext("enabled") or "").strip().lower() in ("true", "1")
+            ts_val = (cfg.findtext("timesync") or "1").strip() in ("1", "true")
+            cfg_name = (cfg.findtext("channelname") or "").strip()
+            ch_name = live_names.get(ch_num) or cfg_name or stored_names.get(ch_num) or f"Kanał {ch_num}"
+            raw_pw = cfg.findtext("password") or ""
+            main_res = (cfg.findtext("main") or "").split(":")[-1]
+            sub_res = (cfg.findtext("sub") or "").split(":")[-1]
+            channels.append({
+                "channel_number": ch_num,
+                "name": ch_name,
+                "ip": cam_ip,
+                "port": cam_port,
+                "user": cam_user,
+                "protocol": proto,
+                "enabled": enabled_val,
+                "connected": bool(is_connected),
+                "connection_state": conn_state or ("connected" if is_connected else "noconfig"),
+                "timesync": ts_val,
+                "model": (cfg.findtext("DeviceModel") or "").strip(),
+                "main_resolution": "" if main_res in ("0x0", "-1") else main_res,
+                "sub_resolution": "" if sub_res in ("0x0", "-1") else sub_res,
+                "has_password": bool(raw_pw),
+            })
+        for default_proto in ("QUVII", "Kenik", "onvif", "rtsp"):
+            if all(p.lower() != default_proto.lower() for p in protocols_seen):
+                protocols_seen.append(default_proto)
+        return {
+            "dvr_id": dvr_id,
+            "dvr_name": dvr_name,
+            "dvr_ip": nvr_ip,
+            "protocol_family": "tdk",
+            "supported_protocols": protocols_seen,
+            "total_channels": len(channels),
+            "channels": sorted(channels, key=lambda c: c["channel_number"]),
+        }
+
+    # Fallback when recorder is temporarily offline or uses XM NETIP without channelmanagement
+    fallback_channels = [
+        {
+            "channel_number": ch_num,
+            "name": ch_name or f"Kanał {ch_num}",
+            "ip": "",
+            "port": nvr_port,
+            "user": "admin",
+            "protocol": "QUVII",
+            "enabled": False,
+            "connected": False,
+            "connection_state": "offline",
+            "timesync": True,
+            "model": "",
+            "main_resolution": "",
+            "sub_resolution": "",
+            "has_password": False,
+        }
+        for ch_num, ch_name in sorted(stored_names.items())
+    ]
+    return {
+        "dvr_id": dvr_id,
+        "dvr_name": dvr_name,
+        "dvr_ip": nvr_ip,
+        "recorder_online": False,
+        "protocol_family": "offline",
+        "supported_protocols": ["QUVII", "Kenik", "onvif", "rtsp"],
+        "total_channels": len(fallback_channels),
+        "channels": fallback_channels,
+    }
+
+
+@app.get("/api/dvrs/{dvr_id}/channels/manage")
+def endpoint_list_nvr_managed_channels(dvr_id: int):
+    return list_nvr_managed_channels(dvr_id)
+
+
+@app.get("/api/dvrs/{dvr_id}/channels/{channel_number}/detail")
+def endpoint_get_nvr_channel_detail(dvr_id: int, channel_number: int):
+    inventory = list_nvr_managed_channels(dvr_id)
+    channel = next((c for c in inventory["channels"] if c["channel_number"] == channel_number), None)
+    if channel is None:
+        raise HTTPException(status_code=404, detail="Nie znaleziono wskazanego kanału w rejestratorze.")
+    _, nvr_ip, _, nvr_user, nvr_password = _load_dvr_row(dvr_id)
+    family = inventory["protocol_family"]
+    if family == "tdk":
+        _, osd = tdk_read_channel_osd(nvr_ip, nvr_user, nvr_password, channel_number)
+    elif family == "hikvision":
+        osd = hikvision_read_channel_osd(nvr_ip, nvr_user, nvr_password, channel_number)
+    else:
+        osd = {"osd_supported": False, "osd_show_time": None, "osd_show_name": None}
+    return {
+        "dvr_id": dvr_id,
+        "protocol_family": family,
+        "supported_protocols": inventory["supported_protocols"],
+        "channel": {**channel, **osd},
+    }
+
+
+@app.put("/api/dvrs/{dvr_id}/channels/{channel_number}")
+def endpoint_update_nvr_channel(dvr_id: int, channel_number: int, update: ChannelConfigUpdate):
+    if channel_number < 1:
+        raise HTTPException(status_code=422, detail="Numer kanału musi być dodatni.")
+    clean_ip = update.ip.strip()
+    if clean_ip:
+        if not (1 <= update.port <= 65535):
+            raise HTTPException(status_code=422, detail="Port kamery musi mieścić się w zakresie 1–65535.")
+        if any(ch in clean_ip for ch in ("<", ">", " ", '"', "'")):
+            raise HTTPException(status_code=422, detail="Nieprawidłowy adres IP kamery.")
+    clean_name = update.name.strip() or f"Kanał {channel_number}"
+    clean_user = update.user.strip() or "admin"
+
+    _, nvr_ip, _, nvr_user, nvr_password = _load_dvr_row(dvr_id)
+
+    if is_hikvision_nvr(nvr_ip, nvr_user, nvr_password):
+        if clean_ip:
+            ch_path = f"/ISAPI/ContentMgmt/InputProxy/channels/{channel_number}"
+            existing_raw = hikvision_isapi_get(nvr_ip, nvr_user, nvr_password, ch_path, timeout=6)
+            if existing_raw:
+                root = ET.fromstring(existing_raw)
+                for el in root.iter():
+                    local = xml_local_name(el)
+                    if local == "name":
+                        el.text = clean_name
+                    elif local == "ipAddress":
+                        el.text = clean_ip
+                    elif local == "managePortNo":
+                        el.text = str(update.port)
+                    elif local == "userName":
+                        el.text = clean_user
+                    elif local == "proxyProtocol" and update.protocol.strip():
+                        el.text = update.protocol.strip()
+                if update.password:
+                    desc = next((c for c in root.iter() if xml_local_name(c) == "sourceInputPortDescriptor"), None)
+                    if desc is not None:
+                        pw_el = next((c for c in desc if xml_local_name(c) == "adminPassword"), None)
+                        if pw_el is None:
+                            pw_el = ET.SubElement(desc, "adminPassword")
+                        pw_el.text = update.password
+                resp = hikvision_isapi_post(
+                    nvr_ip, nvr_user, nvr_password, ch_path,
+                    ET.tostring(root, encoding="utf-8", xml_declaration=True),
+                    timeout=10, method="PUT",
+                )
+                if not resp:
+                    raise HTTPException(status_code=502, detail="Rejestrator Hikvision odrzucił zapis konfiguracji kanału.")
+        _persist_channel_name(dvr_id, channel_number, clean_name)
+        if update.password:
+            _save_channel_password_override(dvr_id, channel_number, update.password)
+        if update.osd_show_time is not None or update.osd_show_name is not None:
+            try:
+                hikvision_write_channel_osd(
+                    nvr_ip, nvr_user, nvr_password, channel_number,
+                    update.osd_show_time, update.osd_show_name,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        invalidate_nvr_channel_streams(dvr_id, channel_number)
+        return endpoint_get_nvr_channel_detail(dvr_id, channel_number)
+
+    cfg_root = tdk_send_command(nvr_ip, nvr_user, nvr_password, "get.channelmanagement.config", timeout=15)
+    if cfg_root is None or (cfg_root.findtext(".//error") or "").strip() != "0":
+        raise HTTPException(status_code=502, detail="Rejestrator nie udostępnił tabeli konfiguracji kanałów.")
+    ch_elem = next(
+        (c for c in cfg_root.findall(".//channel") if (c.findtext("id") or "").strip() == str(channel_number)),
+        None,
+    )
+    if ch_elem is None or ch_elem.find("config") is None:
+        raise HTTPException(status_code=404, detail="Nie znaleziono wskazanego kanału w rejestratorze.")
+    cfg = ch_elem.find("config")
+
+    cur_ip = (cfg.findtext("ipaddress") or "").strip()
+    if cur_ip in ("0.0.0.0", "127.0.0.1"):
+        cur_ip = ""
+    cur_port_str = (cfg.findtext("port") or "34567").strip()
+    cur_port = int(cur_port_str) if cur_port_str.isdigit() else 34567
+    cur_user = (cfg.findtext("username") or "").strip()
+    cur_proto = (cfg.findtext("protocol") or "QUVII").strip()
+    cur_ts = (cfg.findtext("timesync") or "1").strip() in ("1", "true")
+
+    target_proto = update.protocol.strip() or cur_proto or "QUVII"
+    connection_changed = (
+        clean_ip != cur_ip
+        or (bool(clean_ip) and (
+            update.port != cur_port
+            or clean_user != cur_user
+            or target_proto.lower() != cur_proto.lower()
+            or bool(update.timesync) != cur_ts
+            or bool(update.password)
+        ))
+    )
+
+    if connection_changed:
+        if not clean_ip:
+            del_resp = tdk_send_command(
+                nvr_ip, nvr_user, nvr_password,
+                "set.channelmanagement.delete", f"<channel>{channel_number}</channel>", timeout=10,
+            )
+            if del_resp is None or (del_resp.findtext(".//error") or "").strip() != "0":
+                raise HTTPException(status_code=502, detail="Rejestrator odrzucił usunięcie kamery z kanału.")
+            _save_channel_password_override(dvr_id, channel_number, None)
+        else:
+            conn_val = (cfg.findtext("connection") or "disconnected").strip()
+            main_val = (cfg.findtext("main") or "-1:0x0").strip()
+            sub_val = (cfg.findtext("sub") or "-1:0x0").strip()
+            type_val = (cfg.findtext("type") or "manual").strip() or "manual"
+            mainparam = cfg.findtext("mainparam") or ""
+            subparam = cfg.findtext("subparam") or ""
+            remoteid = (cfg.findtext("remoteid") or "1").strip() or "1"
+            ts_str = "1" if update.timesync else "0"
+            pw_tag = tdk_encode_channel_password_tag(nvr_ip, nvr_user, nvr_password, update.password)
+            ch_payload = (
+                f"<channel><id>{channel_number}</id><config>"
+                f"<connection>{html.escape(conn_val)}</connection>"
+                f"<main>{html.escape(main_val)}</main>"
+                f"<sub>{html.escape(sub_val)}</sub>"
+                f"<enabled>true</enabled>"
+                f"<type>{html.escape(type_val)}</type>"
+                f"<ipaddress>{html.escape(clean_ip)}</ipaddress>"
+                f"<port>{update.port}</port>"
+                f"<username>{html.escape(clean_user)}</username>"
+                f"{pw_tag}"
+                f"<protocol>{html.escape(target_proto)}</protocol>"
+                f"<timesync>{ts_str}</timesync>"
+                f"<mainparam>{html.escape(mainparam)}</mainparam>"
+                f"<subparam>{html.escape(subparam)}</subparam>"
+                f"<remoteid>{html.escape(remoteid)}</remoteid>"
+                f"</config></channel>"
+            )
+            set_resp = tdk_send_command(
+                nvr_ip, nvr_user, nvr_password, "set.channelmanagement.config", ch_payload, timeout=12
+            )
+            if set_resp is None or (set_resp.findtext(".//error") or "").strip() != "0":
+                err_code = set_resp.findtext(".//error") if set_resp is not None else "brak odpowiedzi"
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Rejestrator odrzucił zapis parametrów kamery na kanale (kod={err_code}).",
+                )
+            if update.password:
+                _save_channel_password_override(dvr_id, channel_number, update.password)
+
+    name_payload = f"<channel><id>{channel_number}</id><name>{html.escape(clean_name)}</name></channel>"
+    name_resp = tdk_send_command(nvr_ip, nvr_user, nvr_password, "set.encode.channelname", name_payload, timeout=10)
+    if name_resp is None or (name_resp.findtext(".//error") or "").strip() != "0":
+        raise HTTPException(status_code=502, detail="Rejestrator odrzucił zmianę nazwy kamery.")
+    _persist_channel_name(dvr_id, channel_number, clean_name)
+
+    if update.osd_show_time is not None or update.osd_show_name is not None:
+        try:
+            tdk_write_channel_osd(
+                nvr_ip, nvr_user, nvr_password, channel_number,
+                update.osd_show_time, update.osd_show_name,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    invalidate_nvr_channel_streams(dvr_id, channel_number)
+    return endpoint_get_nvr_channel_detail(dvr_id, channel_number)
+
+
+@app.get("/api/dvrs/{dvr_id}/channels/{channel_number}/thumbnail")
+def endpoint_nvr_channel_thumbnail(dvr_id: int, channel_number: int):
+    if channel_number < 1:
+        raise HTTPException(status_code=422, detail="Numer kanału musi być dodatni.")
+    stream_name = ensure_go2rtc_stream(dvr_id, channel_number, stream=2)
+    frame_url = f"{GO2RTC_API}/api/frame.jpeg?src={urllib.parse.quote(stream_name)}"
+    try:
+        with urllib.request.urlopen(frame_url, timeout=8) as resp:
+            jpeg = resp.read()
+        if jpeg.startswith(b"\xff\xd8"):
+            return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    except Exception:
+        pass
+
+    ffmpeg = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")
+    if ffmpeg:
+        rtsp_url = f"{GO2RTC_RTSP}/{stream_name}"
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", "-rtsp_transport", "tcp", "-timeout", "5000000",
+                 "-i", rtsp_url, "-frames:v", "1", "-vf", "scale='min(640,iw)':-2",
+                 "-f", "image2", "-vcodec", "mjpeg", "pipe:1"],
+                capture_output=True, timeout=10, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+                return Response(content=proc.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        except Exception:
+            pass
+    raise HTTPException(status_code=502, detail="Brak obrazu ze strumienia pomocniczego kamery.")
+
+
+def _resolve_channel_camera_endpoint(dvr_id: int, channel_number: int,
+                                     explicit_password: str = "") -> tuple[dict, list[str]]:
+    _, nvr_ip, nvr_port, nvr_user, nvr_password = _load_dvr_row(dvr_id)
+    candidates: list[str] = []
+    if explicit_password:
+        candidates.append(explicit_password)
+
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            override = conn.execute(
+                "SELECT password FROM nvr_channel_credentials WHERE dvr_id = ? AND channel_number = ?",
+                (dvr_id, channel_number),
+            ).fetchone()
+            if override and override[0] and override[0] not in candidates:
+                candidates.append(override[0])
+    except sqlite3.Error:
+        pass
+
+    cam_ip = ""
+    cam_port = 34567
+    cam_user = "admin"
+    cam_proto = ""
+    timesync_enabled = True
+
+    if is_hikvision_nvr(nvr_ip, nvr_user, nvr_password):
+        inv = list_nvr_managed_channels(dvr_id)
+        ch = next((c for c in inv["channels"] if c["channel_number"] == channel_number), None)
+        if ch:
+            cam_ip = ch["ip"]
+            cam_port = ch["port"]
+            cam_user = ch["user"] or "admin"
+            cam_proto = ch["protocol"]
+            timesync_enabled = ch["timesync"]
+    else:
+        cfg_root = tdk_send_command(nvr_ip, nvr_user, nvr_password, "get.channelmanagement.config", timeout=12)
+        if cfg_root is not None and (cfg_root.findtext(".//error") or "").strip() == "0":
+            ch_el = next(
+                (c for c in cfg_root.findall(".//channel") if (c.findtext("id") or "").strip() == str(channel_number)),
+                None,
+            )
+            if ch_el is not None and ch_el.find("config") is not None:
+                cfg = ch_el.find("config")
+                cam_ip = (cfg.findtext("ipaddress") or "").strip()
+                if cam_ip in ("0.0.0.0", "127.0.0.1"):
+                    cam_ip = ""
+                p_str = (cfg.findtext("port") or "34567").strip()
+                cam_port = int(p_str) if p_str.isdigit() else 34567
+                cam_user = (cfg.findtext("username") or "admin").strip() or "admin"
+                cam_proto = (cfg.findtext("protocol") or "").strip()
+                timesync_enabled = (cfg.findtext("timesync") or "1").strip() in ("1", "true")
+                raw_pw = cfg.findtext("password") or ""
+                if raw_pw and set(raw_pw) != {"*"} and raw_pw not in candidates:
+                    candidates.append(raw_pw)
+
+    if cam_ip:
+        try:
+            with sqlite3.connect("data/dvrs.db") as conn:
+                standalone = conn.execute("SELECT password FROM cameras WHERE ip = ?", (cam_ip,)).fetchone()
+            if standalone and standalone[0] and standalone[0] not in candidates:
+                candidates.append(standalone[0])
+        except sqlite3.Error:
+            pass
+
+    if nvr_password and nvr_password not in candidates:
+        candidates.append(nvr_password)
+    if "" not in candidates:
+        candidates.append("")
+
+    meta = {
+        "nvr_ip": nvr_ip,
+        "nvr_port": nvr_port,
+        "nvr_user": nvr_user,
+        "nvr_password": nvr_password,
+        "cam_ip": cam_ip,
+        "cam_port": cam_port,
+        "cam_user": cam_user,
+        "cam_protocol": cam_proto,
+        "timesync": timesync_enabled,
+    }
+    return meta, candidates
+
+
+def probe_channel_camera_clock(cam_ip: str, cam_port: int, cam_user: str,
+                               candidates: list[str]) -> tuple[str, dict, str]:
+    from tools.inspect_recorder_config import read_time as read_native_0x31
+    for pw in candidates:
+        try:
+            tdk = tdk_read_recorder_time(cam_ip, cam_port, cam_user, pw)
+            if tdk is not None:
+                return "Qualvision /tdkcgi", tdk, pw
+        except Exception:
+            pass
+        try:
+            onvif = onvif_read_device_time(cam_ip, cam_user, pw)
+            if onvif:
+                return "ONVIF", onvif, pw
+        except Exception:
+            pass
+        try:
+            hik = hikvision_read_recorder_time(cam_ip, cam_user, pw)
+            if hik is not None:
+                return "Hikvision ISAPI", hik, pw
+        except Exception:
+            pass
+        for probe_port in ({cam_port, 34567} if cam_port else {34567}):
+            try:
+                native = read_native_0x31(cam_ip, probe_port, cam_user, pw)
+                if native:
+                    return "QUVII (0x31)", enrich_device_time_info(native), pw
+            except Exception:
+                pass
+    raise RuntimeError("Nie udało się odczytać zegara bezpośrednio z kamery (sprawdź połączenie lub hasło kamery).")
+
+
+def compare_channel_camera_and_nvr_time(dvr_id: int, channel_number: int,
+                                        explicit_password: str = "") -> dict:
+    meta, candidates = _resolve_channel_camera_endpoint(dvr_id, channel_number, explicit_password)
+    try:
+        nvr_proto, nvr_info = read_nvr_device_time(
+            meta["nvr_ip"], meta["nvr_port"], meta["nvr_user"], meta["nvr_password"]
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Brak połączenia z rejestratorem podczas odczytu czasu.",
+        ) from exc
+    if not meta["cam_ip"]:
+        return {
+            "configured": False,
+            "nvr_protocol": nvr_proto,
+            "nvr_time": nvr_info,
+            "camera_time": None,
+            "delta_seconds": None,
+            "mismatch": False,
+            "detail": "Kanał nie ma przypisanego adresu IP kamery.",
+        }
+    try:
+        cam_proto, cam_info, _ = probe_channel_camera_clock(
+            meta["cam_ip"], meta["cam_port"], meta["cam_user"], candidates
+        )
+    except Exception as exc:
+        return {
+            "configured": True,
+            "cam_ip": meta["cam_ip"],
+            "nvr_protocol": nvr_proto,
+            "nvr_time": nvr_info,
+            "camera_time": None,
+            "camera_error": str(exc),
+            "delta_seconds": None,
+            "mismatch": False,
+        }
+    nvr_dt = datetime.fromisoformat(nvr_info["device_local_time"])
+    cam_dt = datetime.fromisoformat(cam_info["device_local_time"])
+    delta = round((cam_dt - nvr_dt).total_seconds())
+    return {
+        "configured": True,
+        "cam_ip": meta["cam_ip"],
+        "timesync": meta["timesync"],
+        "nvr_protocol": nvr_proto,
+        "nvr_time": nvr_info,
+        "camera_protocol": cam_proto,
+        "camera_time": cam_info,
+        "delta_seconds": delta,
+        "mismatch": abs(delta) > 5,
+    }
+
+
+@app.get("/api/dvrs/{dvr_id}/channels/{channel_number}/time")
+def endpoint_get_nvr_channel_camera_time(dvr_id: int, channel_number: int):
+    return compare_channel_camera_and_nvr_time(dvr_id, channel_number)
+
+
+@app.post("/api/dvrs/{dvr_id}/channels/{channel_number}/time/sync")
+def endpoint_sync_nvr_channel_camera_time(
+    dvr_id: int,
+    channel_number: int,
+    payload: ChannelCameraTimeSyncRequest | None = Body(default=None),
+):
+    explicit_pw = (payload.password if payload else "") or ""
+    meta, candidates = _resolve_channel_camera_endpoint(dvr_id, channel_number, explicit_pw)
+    if not meta["cam_ip"]:
+        raise HTTPException(status_code=422, detail="Kanał nie ma przypisanego adresu IP kamery.")
+
+    try:
+        _, nvr_info = read_nvr_device_time(
+            meta["nvr_ip"], meta["nvr_port"], meta["nvr_user"], meta["nvr_password"]
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Brak połączenia z rejestratorem podczas odczytu czasu.",
+        ) from exc
+    nvr_wall_dt = datetime.fromisoformat(nvr_info["device_local_time"])
+    nvr_dst = bool(nvr_info.get("dst_enabled", True))
+    nvr_tz_raw = nvr_info.get("timezone") or ""
+    nvr_tz_min = parse_gmt_offset_minutes(nvr_tz_raw)
+    if nvr_tz_min is not None and not (nvr_dst and nvr_tz_min == 60):
+        target_utc = nvr_wall_dt.replace(tzinfo=timezone(timedelta(minutes=nvr_tz_min))).astimezone(timezone.utc)
+    else:
+        target_utc = nvr_wall_dt.replace(tzinfo=app_timezone()).astimezone(timezone.utc)
+
+    sync_settings = {
+        "source": "manual",
+        "dst_enabled": nvr_dst,
+        "timezone_offset": nvr_tz_raw if nvr_tz_min is not None else "",
+        "wall_datetime": nvr_wall_dt,
+    }
+
+    applied = False
+    last_err = ""
+    for pw in candidates:
+        try:
+            res = tdk_set_recorder_time(
+                meta["cam_ip"], meta["cam_port"], meta["cam_user"], pw, target_utc, settings=sync_settings
+            )
+            if res is not None:
+                applied = True
+                break
+        except Exception as exc:
+            last_err = str(exc)
+        try:
+            cam_tz = (posix_timezone_for_minutes(nvr_tz_min, dst_enabled=nvr_dst)
+                      if nvr_tz_min is not None else None)
+            onvif_set_device_time(meta["cam_ip"], meta["cam_user"], pw, target_utc,
+                                  timezone_name=cam_tz, dst_enabled=nvr_dst)
+            applied = True
+            break
+        except Exception as exc:
+            last_err = str(exc)
+        try:
+            hik = hikvision_set_recorder_time(meta["cam_ip"], meta["cam_user"], pw, target_utc, settings=sync_settings)
+            if hik is not None:
+                applied = True
+                break
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not applied and not is_hikvision_nvr(meta["nvr_ip"], meta["nvr_user"], meta["nvr_password"]):
+        cfg_root = tdk_send_command(
+            meta["nvr_ip"], meta["nvr_user"], meta["nvr_password"], "get.channelmanagement.config", timeout=12
+        )
+        ch_el = (
+            next(
+                (c for c in cfg_root.findall(".//channel") if (c.findtext("id") or "").strip() == str(channel_number)),
+                None,
+            )
+            if cfg_root is not None else None
+        )
+        cfg = ch_el.find("config") if ch_el is not None else None
+        if cfg is not None:
+            ch_payload = (
+                f"<channel><id>{channel_number}</id><config>"
+                f"<connection>{html.escape((cfg.findtext('connection') or 'connected').strip())}</connection>"
+                f"<main>{html.escape((cfg.findtext('main') or '-1:0x0').strip())}</main>"
+                f"<sub>{html.escape((cfg.findtext('sub') or '-1:0x0').strip())}</sub>"
+                f"<enabled>true</enabled>"
+                f"<type>{html.escape((cfg.findtext('type') or 'manual').strip() or 'manual')}</type>"
+                f"<ipaddress>{html.escape(meta['cam_ip'])}</ipaddress>"
+                f"<port>{meta['cam_port']}</port>"
+                f"<username>{html.escape(meta['cam_user'])}</username>"
+                f"<protocol>{html.escape(meta['cam_protocol'] or 'QUVII')}</protocol>"
+                f"<timesync>1</timesync>"
+                f"<mainparam>{html.escape(cfg.findtext('mainparam') or '')}</mainparam>"
+                f"<subparam>{html.escape(cfg.findtext('subparam') or '')}</subparam>"
+                f"<remoteid>{html.escape((cfg.findtext('remoteid') or '1').strip() or '1')}</remoteid>"
+                f"</config></channel>"
+            )
+            set_res = tdk_send_command(
+                meta["nvr_ip"], meta["nvr_user"], meta["nvr_password"],
+                "set.channelmanagement.config", ch_payload, timeout=10,
+            )
+            if set_res is not None and (set_res.findtext(".//error") or "").strip() == "0":
+                time_module.sleep(1.0)
+                recheck = compare_channel_camera_and_nvr_time(dvr_id, channel_number, explicit_pw)
+                if recheck.get("camera_time") and not recheck.get("mismatch"):
+                    return recheck
+
+    if not applied:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Kamera {meta['cam_ip']} nie przyjęła bezpośredniego zapisu czasu ({last_err or 'sprawdź hasło kamery'}).",
+        )
+    if explicit_pw:
+        _save_channel_password_override(dvr_id, channel_number, explicit_pw)
+    return compare_channel_camera_and_nvr_time(dvr_id, channel_number, explicit_pw)
 
 
 @app.delete("/api/cameras/{camera_id}")

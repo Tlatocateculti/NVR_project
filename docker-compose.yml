@@ -3,6 +3,8 @@ services:
     build: .
     restart: unless-stopped
     environment:
+      TZ: ${TZ:-Europe/Warsaw}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Warsaw}
       AUTH_ENABLED: ${AUTH_ENABLED:-false}
       AUTH_SESSION_SECRET: ${AUTH_SESSION_SECRET:-}
       AUTH_PUBLIC_URL: ${AUTH_PUBLIC_URL:-}

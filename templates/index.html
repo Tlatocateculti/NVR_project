@@ -116,10 +116,28 @@
         .device-menu:hover { background: #4a4a4a; color: white; }
         .modal-backdrop { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(0,0,0,.65); }
         .modal-backdrop[hidden] { display: none; }
-        .config-modal { width: min(520px, 100%); max-height: calc(100vh - 40px); overflow-y: auto; background: #242424; border: 1px solid #555; border-radius: 8px; padding: 20px; box-shadow: 0 18px 60px #000; }
+        .config-modal { width: min(600px, 100%); max-height: calc(100vh - 40px); overflow-y: auto; background: #242424; border: 1px solid #555; border-radius: 8px; padding: 20px; box-shadow: 0 18px 60px #000; }
+        #device-config-modal.is-nvr .config-modal { width: min(840px, 100%); }
+        .channel-editor-topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+        .channel-editor-topbar select { flex: 1 1 280px; font-weight: 600; }
+        .channel-editor-grid { display: grid; grid-template-columns: minmax(260px, 1.05fr) minmax(260px, 1fr); gap: 16px; align-items: start; }
+        @media (max-width: 720px) { .channel-editor-grid { grid-template-columns: 1fr; } }
+        .channel-thumb-frame { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #101010; border: 1px solid #3d3d3d; border-radius: 6px; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+        .channel-thumb-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
+        .channel-thumb-placeholder { padding: 14px; text-align: center; font-size: 12.5px; color: #8a8a8a; line-height: 1.5; }
+        .channel-thumb-overlay { position: absolute; top: 7px; left: 8px; right: 8px; display: flex; justify-content: space-between; align-items: center; pointer-events: none; }
+        .channel-thumb-tag { padding: 2px 7px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); border: 1px solid rgba(255, 255, 255, 0.16); color: #ddd; font-size: 11px; }
+        .channel-thumb-refresh { pointer-events: auto; padding: 3px 8px; font-size: 11px; background: rgba(25, 25, 25, 0.85); border: 1px solid #5a5a5a; color: #eee; border-radius: 4px; }
+        .channel-thumb-refresh:hover { background: #3b3b3b; }
+        .channel-subcard { background: #1b1b1b; border: 1px solid #383838; border-radius: 6px; padding: 10px 12px; margin-top: 10px; }
+        .channel-subcard-title { font-size: 12px; font-weight: 600; color: #bbb; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+        .channel-mismatch-alert { margin-top: 8px; padding: 8px 10px; border-radius: 5px; background: #472817; border: 1px solid #9c5628; color: #ffd6b0; font-size: 12px; line-height: 1.45; font-weight: 600; }
+        .channel-fields-card { background: #1d1d1d; border: 1px solid #383838; border-radius: 6px; padding: 12px 14px; }
+        .channel-fields-card label { margin: 8px 0; }
         .config-modal h2 { margin: 0 0 16px; font-size: 18px; }
         .config-modal label { display: flex; flex-direction: column; gap: 6px; margin: 11px 0; font-size: 13px; color: #ccc; }
-        .config-modal input { padding: 9px; color: #fff; background: #181818; border: 1px solid #555; border-radius: 4px; }
+        .config-modal input:not([type="checkbox"]), .config-modal select { padding: 9px; color: #fff; background: #181818; border: 1px solid #555; border-radius: 4px; color-scheme: dark; }
+        .config-modal input[type="checkbox"] { width: 17px; height: 17px; accent-color: #2196f3; }
         .config-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
         #full-scan-modal .config-modal { width: min(760px, 100%); }
         .network-selection-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -456,7 +474,29 @@
         .settings-fieldset legend { padding: 0 8px; color: #ddd; font-size: 13px; font-weight: bold; }
         .settings-folder-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
         .settings-folder-row input { min-width: 0; flex: 1; }
-        .settings-content input[type=text], .settings-content select { background: #181818; border: 1px solid #555; color: #eee; border-radius: 4px; padding: 10px; font-size: 13px; }
+        .settings-content input[type=text], .settings-content input[type=number], .settings-content input[type=date], .settings-content input[type=time], .settings-content select { background: #181818; border: 1px solid #555; color: #eee; border-radius: 4px; padding: 10px; font-size: 13px; color-scheme: dark; }
+        .time-readout-card { background: #1b1b1b; border: 1px solid #3a3a3a; border-radius: 6px; padding: 12px 14px; margin: 10px 0 12px; }
+        .time-readout-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+        .time-readout-values { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: #e6e6e6; margin-top: 6px; }
+        .time-readout-values strong { color: #fff; font-family: monospace; font-size: 13.5px; }
+        .time-readout-meta { font-size: 12px; color: #9a9a9a; margin-top: 6px; }
+        .time-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+        .time-badge-ok { background: #1e3d28; color: #9be7b0; border: 1px solid #346b45; }
+        .time-badge-warn { background: #443518; color: #ffd98e; border: 1px solid #755b26; }
+        .time-badge-err { background: #462222; color: #ffb4b4; border: 1px solid #7d3c3c; }
+        .time-badge-neutral { background: #2d3742; color: #bcd8f5; border: 1px solid #485b70; }
+        .time-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+        .time-toolbar button, .btn-compact { padding: 6px 10px; font-size: 12px; background: #333; border: 1px solid #525252; color: #eaeaea; border-radius: 4px; }
+        .time-toolbar button:hover, .btn-compact:hover { background: #444; border-color: #6a6a6a; }
+        .btn-primary-action { background: #1976d2; border: 1px solid #2b8ae6; color: #fff; font-weight: 600; }
+        .btn-primary-action:hover { background: #1e88e5; }
+        .time-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .time-overview-wrap { margin-top: 14px; border: 1px solid #3c3c3c; border-radius: 6px; overflow-x: auto; background: #1d1d1d; }
+        .time-overview-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+        .time-overview-table th, .time-overview-table td { padding: 8px 10px; border-bottom: 1px solid #323232; text-align: left; vertical-align: middle; }
+        .time-overview-table th { background: #282828; color: #aaa; font-weight: 600; }
+        .time-overview-table tbody tr:hover { background: #272727; }
+        .time-overview-table .mono { font-family: monospace; font-size: 13px; color: #f0f0f0; }
         .settings-content button { padding: 10px 14px; white-space: nowrap; }
         .settings-checkbox { display: flex; align-items: center; gap: 10px; margin-top: 20px; font-size: 14px; cursor: pointer; }
         .settings-checkbox input { width: 17px; height: 17px; accent-color: #2196f3; flex-shrink: 0; }
@@ -786,21 +826,112 @@
                 <details class="settings-group" style="margin-top:16px;">
                     <summary>Synchronizacja czasu urządzeń</summary>
                     <div class="settings-group-body">
-                        <p class="settings-help">Kamery są aktualizowane przez ONVIF. Rejestratory bez potwierdzonej komendy zapisu pozostaną widoczne w raporcie, zamiast zostać pominięte.</p>
-                        <div class="settings-fields">
-                            <label>Źródło czasu<select id="time-sync-source" onchange="toggleTimeSyncSource()"><option value="container">Serwer / kontener aplikacji</option><option value="ntp">Wskazany serwer NTP</option><option value="manual">Ręcznie ustawiona data</option></select></label>
-                            <label id="time-sync-ntp-row">Serwer NTP<input id="time-sync-ntp" placeholder="pool.ntp.org"></label>
-                            <label id="time-sync-manual-row" hidden>Data i godzina<input id="time-sync-manual" type="datetime-local"></label>
-                            <label>Interwał (min)<input id="time-sync-interval" type="number" min="1" max="1440" value="10"></label>
-                        </div>
-                        <label class="settings-checkbox"><input id="time-sync-enabled" type="checkbox" checked> Automatycznie aktualizuj czas</label>
-                        <div class="settings-fields">
-                            <label>Zakres<select id="time-sync-target-mode" onchange="renderTimeSyncTargets()"><option value="all">Wszystkie dołączone urządzenia</option><option value="category">Wybrana kategoria</option><option value="devices">Wybrane urządzenia</option></select></label>
-                            <label id="time-sync-category-row" hidden>Kategoria<select id="time-sync-category" onchange="renderTimeSyncTargets()"></select></label>
-                        </div>
-                        <div id="time-sync-devices" class="settings-help" hidden></div>
-                        <div style="margin-top:12px;"><button type="button" onclick="saveTimeSyncSettings()">Zapisz harmonogram</button> <button type="button" class="btn-success" onclick="runTimeSyncNow()">Aktualizuj datę w wybranych urządzeniach</button></div>
-                        <div id="time-sync-status" class="settings-help" role="status" style="margin-top:10px;"></div>
+                        <p class="settings-help">Rejestratory (Qualvision/TDK, Hikvision ISAPI, XM NETIP) oraz kamery (ONVIF) mają wymuszany czas, datę, strefę czasową oraz ustawienie czasu letniego (DST) z pełną weryfikacją odczytu po zapisie.</p>
+
+                        <fieldset class="settings-fieldset" style="margin-top:12px;">
+                            <legend>Źródło czasu i tryb ustawiania</legend>
+                            <div class="settings-fields">
+                                <label>Tryb / źródło czasu
+                                    <select id="time-sync-source" onchange="toggleTimeSyncSource()">
+                                        <option value="container">Automatycznie — czas serwera / aplikacji</option>
+                                        <option value="ntp">Automatycznie — wskazany serwer NTP</option>
+                                        <option value="manual">Ręcznie — własna data i godzina</option>
+                                    </select>
+                                </label>
+                                <label id="time-sync-interval-row">Interwał harmonogramu (min)
+                                    <input id="time-sync-interval" type="number" min="1" max="1440" value="10">
+                                </label>
+                            </div>
+
+                            <div id="time-sync-ntp-row" style="margin-top:14px;" hidden>
+                                <label style="display:flex; flex-direction:column; gap:8px; font-size:13px;">Adres serwera NTP
+                                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                        <input id="time-sync-ntp" type="text" placeholder="np. tempus1.gum.gov.pl lub pool.ntp.org" style="flex:1; min-width:220px;">
+                                        <button type="button" class="btn-compact" onclick="previewTimeSource('ntp')">⟳ Pobierz podgląd czasu z NTP</button>
+                                        <button type="button" class="btn-compact" onclick="pullSourceIntoManualFields('ntp', 'both')">📥 Pobierz z NTP do pól ręcznych</button>
+                                    </div>
+                                </label>
+                            </div>
+
+                            <div id="time-sync-manual-row" style="margin-top:14px;" hidden>
+                                <div class="settings-fields">
+                                    <label>Data (RRRR-MM-DD)
+                                        <input id="time-sync-manual-date" type="date">
+                                    </label>
+                                    <label>Godzina (GG:MM:SS)
+                                        <input id="time-sync-manual-clock" type="time" step="1">
+                                    </label>
+                                </div>
+                                <div class="time-toolbar" style="margin-top:10px;">
+                                    <button type="button" onclick="fillGlobalManualNow('both')">⌚ Pobierz aktualną datę i czas</button>
+                                    <button type="button" onclick="fillGlobalManualNow('date')">📅 Pobierz tylko dzisiejszą datę</button>
+                                    <button type="button" onclick="fillGlobalManualNow('clock')">🕒 Pobierz tylko bieżący czas</button>
+                                    <button type="button" onclick="pullSourceIntoManualFields('ntp', 'both')">🌐 Pobierz datę i czas z NTP</button>
+                                </div>
+                                <p class="settings-help" style="margin:4px 0 0;">W trybie ręcznym rejestratory mają automatycznie wyłączany wewnętrzny klient NTP, aby nie nadpisał ręcznie ustawionej godziny.</p>
+                            </div>
+
+                            <div id="time-sync-source-preview" class="time-readout-card" style="margin-top:14px;">
+                                <div class="time-readout-header">
+                                    <span style="font-size:12.5px; color:#bbb;">Czas odniesienia (serwer aplikacji):</span>
+                                    <button type="button" class="btn-compact" onclick="previewTimeSource()">⟳ Odśwież podgląd czasu źródła</button>
+                                </div>
+                                <div id="time-sync-source-preview-values" class="time-readout-values">Kliknij „Odśwież podgląd czasu źródła”, aby pobrać bieżącą datę i godzinę.</div>
+                            </div>
+                        </fieldset>
+
+                        <fieldset class="settings-fieldset" style="margin-top:14px;">
+                            <legend>Czas letni (DST) i automatyzacja</legend>
+                            <label class="settings-checkbox" style="margin-top:4px;">
+                                <input id="time-sync-dst-enabled" type="checkbox" checked>
+                                Czas letni (DST) — włącz automatyczną zmianę czasu letni / zimowy na urządzeniach (III / X)
+                            </label>
+                            <p class="settings-help" style="margin:6px 0 0 27px;">Gdy włączone, rejestratory i kamery otrzymują bazową strefę zimową (GMT+01:00) oraz aktywną regułę przejścia na czas letni. Gdy wyłączone, sprzętowa reguła DST na urządzeniach zostaje wyłączona.</p>
+                            <label class="settings-checkbox" style="margin-top:14px;">
+                                <input id="time-sync-enabled" type="checkbox" checked>
+                                Automatycznie aktualizuj czas w tle według harmonogramu (dla trybu serwera i NTP)
+                            </label>
+                        </fieldset>
+
+                        <fieldset class="settings-fieldset" style="margin-top:14px;">
+                            <legend>Zakres urządzeń i wykonanie</legend>
+                            <div class="settings-fields">
+                                <label>Zakres aktualizacji
+                                    <select id="time-sync-target-mode" onchange="renderTimeSyncTargets()">
+                                        <option value="all">Wszystkie dołączone urządzenia</option>
+                                        <option value="category">Wybrana kategoria</option>
+                                        <option value="devices">Wybrane urządzenia</option>
+                                    </select>
+                                </label>
+                                <label id="time-sync-category-row" hidden>Kategoria
+                                    <select id="time-sync-category" onchange="renderTimeSyncTargets()"></select>
+                                </label>
+                            </div>
+                            <div id="time-sync-devices" class="settings-help" style="margin-top:10px;" hidden></div>
+                            <div style="display:flex; flex-wrap:wrap; gap:10px; margin-top:14px;">
+                                <button type="button" onclick="saveTimeSyncSettings()">Zapisz ustawienia i harmonogram</button>
+                                <button type="button" class="btn-success" style="width:auto; margin:0;" onclick="runTimeSyncNow()">⚡ Aktualizuj czas w wybranych urządzeniach</button>
+                                <button type="button" class="btn-primary-action" onclick="loadAllDevicesTimeOverview()">⟳ Pobierz czas i datę ze wszystkich urządzeń</button>
+                            </div>
+                            <div id="time-sync-status" class="settings-help" role="status" style="margin-top:10px;"></div>
+
+                            <div id="time-sync-overview-wrap" class="time-overview-wrap" hidden>
+                                <table class="time-overview-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Urządzenie</th>
+                                            <th>Data</th>
+                                            <th>Godzina</th>
+                                            <th>Strefa</th>
+                                            <th>Czas letni (DST)</th>
+                                            <th>Odchyłka</th>
+                                            <th>Akcje</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="time-sync-overview-body"></tbody>
+                                </table>
+                            </div>
+                        </fieldset>
                     </div>
                 </details>
                 <details class="settings-group" style="margin-top:16px;">
@@ -837,7 +968,159 @@
         <label id="config-device-type-row">Typ urządzenia<select id="config-device-type"></select></label>
         <label>Hasło<span class="password-field"><input id="config-pass" type="password" placeholder="Pozostaw puste, aby nie zmieniać"><button class="password-toggle" type="button" aria-label="Pokaż hasło" title="Pokaż hasło" onclick="togglePasswordVisibility('config-pass', this)">◉</button></span></label>
         <label id="config-rtsp-row">Ścieżka RTSP<input id="config-rtsp-path"></label>
-        <details class="settings-group" open><summary>Czas urządzenia</summary><div class="settings-group-body"><div id="device-time-status" class="settings-help">Odczytuj czas bezpośrednio z urządzenia.</div><button type="button" onclick="readDeviceTime()">Sprawdź czas</button> <button type="button" onclick="syncDeviceTime()">Ustaw czas z aplikacji</button></div></details>
+
+        <details id="nvr-channel-editor-group" class="settings-group" open style="margin-top:14px;" hidden>
+            <summary style="padding:12px 14px; font-size:14.5px;">🎥 Edycja kanałów i kamer rejestratora</summary>
+            <div class="settings-group-body" style="padding:12px 14px 14px;">
+                <div class="channel-editor-topbar">
+                    <select id="nvr-channel-select" aria-label="Wybierz kanał rejestratora" onchange="selectNvrManagedChannel(this.value)"></select>
+                    <span id="ch-edit-conn-badge" class="time-badge time-badge-neutral">—</span>
+                    <button type="button" class="btn-compact" onclick="reloadNvrManagedChannels()">⟳ Odśwież kanały</button>
+                </div>
+
+                <div class="channel-editor-grid">
+                    <div>
+                        <div class="channel-thumb-frame">
+                            <div class="channel-thumb-overlay">
+                                <span class="channel-thumb-tag">Kanał pomocniczy (Sub)</span>
+                                <button id="ch-edit-thumb-btn" type="button" class="channel-thumb-refresh" onclick="refreshSelectedChannelThumbnail()">⟳ Miniatura</button>
+                            </div>
+                            <img id="ch-edit-thumb-img" alt="Miniatura z kanału pomocniczego kamery" hidden>
+                            <div id="ch-edit-thumb-placeholder" class="channel-thumb-placeholder">Wybierz podłączony kanał, aby zobaczyć miniaturę ze strumienia pomocniczego.</div>
+                        </div>
+
+                        <div class="channel-subcard">
+                            <div class="channel-subcard-title">
+                                <span>Nakładki na nagraniu / obrazie (OSD)</span>
+                                <span id="ch-edit-osd-badge" class="time-badge time-badge-neutral" style="font-size:10.5px;">OSD</span>
+                            </div>
+                            <label class="settings-checkbox" style="margin:6px 0; flex-direction:row; font-size:12.5px; color:#e6e6e6;">
+                                <input id="ch-edit-osd-time" type="checkbox">
+                                <span>Wyświetlaj datę i godzinę na nagraniu</span>
+                            </label>
+                            <label class="settings-checkbox" style="margin:6px 0 2px; flex-direction:row; font-size:12.5px; color:#e6e6e6;">
+                                <input id="ch-edit-osd-name" type="checkbox">
+                                <span>Wyświetlaj nazwę kamery na nagraniu</span>
+                            </label>
+                        </div>
+
+                        <div class="channel-subcard">
+                            <div class="channel-subcard-title">
+                                <span>Zegar kamery względem rejestratora</span>
+                                <span id="ch-edit-time-badge" class="time-badge time-badge-neutral">Sprawdzanie…</span>
+                            </div>
+                            <div style="font-size:12px; color:#d8d8d8; display:flex; flex-direction:column; gap:3px;">
+                                <div>Kamera: <strong id="ch-edit-cam-clock" style="font-family:monospace; color:#fff;">—</strong></div>
+                                <div>Rejestrator: <strong id="ch-edit-nvr-clock" style="font-family:monospace; color:#fff;">—</strong></div>
+                            </div>
+                            <div id="ch-edit-time-mismatch" class="channel-mismatch-alert" hidden></div>
+                            <div class="time-toolbar" style="margin:8px 0 0;">
+                                <button id="ch-edit-sync-time-btn" type="button" class="btn-primary-action" style="padding:5px 10px; font-size:12px;" onclick="syncSelectedChannelCameraTime()">⚡ Ustaw czas kamery z rejestratora</button>
+                                <button type="button" onclick="checkSelectedChannelCameraTime()">⟳ Sprawdź czas</button>
+                            </div>
+                            <div id="ch-edit-time-status" class="settings-help" style="margin-top:5px; font-size:11.5px;"></div>
+                        </div>
+                    </div>
+
+                    <div class="channel-fields-card">
+                        <div style="font-size:12.5px; font-weight:600; color:#ddd; margin-bottom:6px;" id="ch-edit-heading">Parametry wybranego kanału</div>
+                        <label>Nazwa kamery / kanału
+                            <input id="ch-edit-name" type="text" placeholder="np. Wejście główne">
+                        </label>
+                        <label>Adres IP kamery
+                            <input id="ch-edit-ip" type="text" placeholder="np. 192.168.49.41 (puste = odepnij)">
+                        </label>
+                        <div class="time-grid-2">
+                            <label>Port kamery
+                                <input id="ch-edit-port" type="number" min="1" max="65535" value="34567">
+                            </label>
+                            <label>Protokół
+                                <select id="ch-edit-protocol">
+                                    <option value="QUVII">QUVII</option>
+                                    <option value="Kenik">Kenik</option>
+                                    <option value="onvif">ONVIF</option>
+                                    <option value="rtsp">RTSP</option>
+                                </select>
+                            </label>
+                        </div>
+                        <label>Login (użytkownik) kamery
+                            <input id="ch-edit-user" type="text" placeholder="admin">
+                        </label>
+                        <label>Hasło kamery
+                            <span class="password-field">
+                                <input id="ch-edit-pass" type="password" placeholder="Pozostaw puste, aby nie zmieniać">
+                                <button class="password-toggle" type="button" aria-label="Pokaż hasło kamery" title="Pokaż hasło kamery" onclick="togglePasswordVisibility('ch-edit-pass', this)">◉</button>
+                            </span>
+                        </label>
+                        <label class="settings-checkbox" style="margin:10px 0 8px; flex-direction:row; font-size:12.5px; color:#ddd;">
+                            <input id="ch-edit-timesync" type="checkbox" checked>
+                            <span>Automatycznie synchronizuj czas kamery z rejestratorem</span>
+                        </label>
+                        <div id="ch-edit-meta" class="settings-help" style="font-size:11.5px; margin-bottom:8px;"></div>
+                        <button id="ch-edit-save-btn" type="button" class="btn-success" style="margin-top:4px;" onclick="saveSelectedNvrChannel()">💾 Zapisz ustawienia kanału</button>
+                        <div id="ch-edit-status" class="settings-help" role="status" style="margin-top:8px;"></div>
+                    </div>
+                </div>
+            </div>
+        </details>
+        <details class="settings-group" open style="margin-top:14px;">
+            <summary style="padding:12px 14px; font-size:14.5px;">Czas, data i czas letni (DST)</summary>
+            <div class="settings-group-body" style="padding:10px 14px 14px;">
+                <div class="time-readout-card" style="margin-top:2px;">
+                    <div class="time-readout-header">
+                        <span style="font-size:12px; color:#aaa; font-weight:600;">Odczyt bezpośrednio z urządzenia</span>
+                        <span id="device-time-drift-badge" class="time-badge time-badge-neutral">Nie odczytano</span>
+                    </div>
+                    <div id="device-time-readout-values" class="time-readout-values">
+                        <span>Data: <strong id="device-read-date">—</strong></span>
+                        <span>Godzina: <strong id="device-read-clock">—</strong></span>
+                        <span>Strefa: <strong id="device-read-tz">—</strong></span>
+                        <span>DST: <strong id="device-read-dst">—</strong></span>
+                    </div>
+                    <div id="device-time-readout-meta" class="time-readout-meta">Kliknij „Pobierz z urządzenia”, aby odczytać bieżący zegar.</div>
+                </div>
+
+                <div class="time-toolbar">
+                    <button type="button" onclick="readDeviceTime('both')">⟳ Pobierz datę i czas z urządzenia</button>
+                    <button type="button" onclick="readDeviceTime('date')" title="Wpisz do pola poniżej tylko datę odczytaną z urządzenia">📅 Pobierz tylko datę</button>
+                    <button type="button" onclick="readDeviceTime('clock')" title="Wpisz do pola poniżej tylko godzinę odczytaną z urządzenia">🕒 Pobierz tylko czas</button>
+                    <button type="button" onclick="fillDeviceModalNow('both')" title="Wstaw do pól bieżący czas komputera / serwera">⌚ Bieżący czas</button>
+                </div>
+
+                <div class="time-grid-2" style="margin-top:6px;">
+                    <label style="margin:4px 0;">Data (RRRR-MM-DD)
+                        <input id="device-time-date" type="date">
+                    </label>
+                    <label style="margin:4px 0;">Godzina (GG:MM:SS)
+                        <input id="device-time-clock" type="time" step="1">
+                    </label>
+                </div>
+
+                <div class="time-grid-2" style="margin-top:8px; align-items:end;">
+                    <label style="margin:4px 0;">Strefa czasowa
+                        <select id="device-time-tz">
+                            <option value="auto">Automatyczna (Europe/Warsaw)</option>
+                            <option value="gmt+00:00">GMT+00:00 (UTC)</option>
+                            <option value="gmt+01:00">GMT+01:00 (CET — zima / baza DST)</option>
+                            <option value="gmt+02:00">GMT+02:00 (CEST — lato stałe)</option>
+                            <option value="gmt+03:00">GMT+03:00</option>
+                            <option value="gmt-01:00">GMT-01:00</option>
+                            <option value="gmt-05:00">GMT-05:00</option>
+                        </select>
+                    </label>
+                    <label class="settings-checkbox" style="margin:0 0 10px; flex-direction:row; font-size:13px; color:#eaeaea;">
+                        <input id="device-time-dst" type="checkbox" checked>
+                        <span>Czas letni (DST — auto III/X)</span>
+                    </label>
+                </div>
+
+                <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;">
+                    <button type="button" class="btn-success" style="width:auto; margin:0; flex:1;" onclick="syncDeviceTime('auto')">⚡ Ustaw automatycznie (serwer / NTP)</button>
+                    <button type="button" class="btn-primary-action" style="flex:1;" onclick="syncDeviceTime('manual')">✎ Ustaw ręcznie z pól</button>
+                </div>
+                <div id="device-time-status" class="settings-help" role="status" style="margin-top:8px;"></div>
+            </div>
+        </details>
         <div id="config-sync-section" style="margin-top:10px;">
             <button id="config-sync-names-btn" type="button" onclick="syncCurrentDeviceNames(event)" style="padding:6px 12px; font-size:12px; background:#333; border:1px solid #555; color:#eee; border-radius:4px; cursor:pointer;">⟳ Odśwież nazwy kanałów z NVR</button>
         </div>
@@ -1034,10 +1317,118 @@
         if ([...select.options].some(option => option.value === previous)) select.value = previous;
     }
 
+    function escapeTimeUiHtml(value) {
+        return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+
+    function padTime2(value) {
+        return String(value).padStart(2, '0');
+    }
+
+    function currentLocalDateAndClock() {
+        const now = new Date();
+        return {
+            date: `${now.getFullYear()}-${padTime2(now.getMonth() + 1)}-${padTime2(now.getDate())}`,
+            clock: `${padTime2(now.getHours())}:${padTime2(now.getMinutes())}:${padTime2(now.getSeconds())}`,
+        };
+    }
+
+    function formatDriftBadge(driftSeconds) {
+        if (typeof driftSeconds !== 'number' || Number.isNaN(driftSeconds)) {
+            return { text: 'Brak odchyłki', cls: 'time-badge-neutral' };
+        }
+        const abs = Math.abs(driftSeconds);
+        const sign = driftSeconds > 0 ? '+' : (driftSeconds < 0 ? '−' : '');
+        let label;
+        if (abs < 60) {
+            label = abs <= 2 ? `Zgodny (${driftSeconds === 0 ? '0' : sign + abs} s)` : `${sign}${abs} s`;
+        } else if (abs < 3600) {
+            label = `${sign}${Math.floor(abs / 60)} min ${abs % 60} s`;
+        } else {
+            const hrs = Math.floor(abs / 3600);
+            const mins = Math.floor((abs % 3600) / 60);
+            label = `${sign}${hrs} godz. ${mins} min`;
+        }
+        const cls = abs <= 5 ? 'time-badge-ok' : (abs <= 120 ? 'time-badge-warn' : 'time-badge-err');
+        return { text: label, cls };
+    }
+
+    function formatDstLabel(timeInfo) {
+        if (!timeInfo || timeInfo.dst_supported === false || typeof timeInfo.dst_enabled !== 'boolean') {
+            return 'Brak obsługi';
+        }
+        return timeInfo.dst_enabled ? 'Włączony' : 'Wyłączony';
+    }
+
+    function normalizeGmtOptionValue(rawTz) {
+        if (!rawTz) return 'auto';
+        const lower = String(rawTz).trim().toLowerCase();
+        if (/^gmt[+-]\d{2}:\d{2}$/.test(lower)) return lower;
+        if (lower.startsWith('cet-1') || lower.startsWith('cst-1:')) return 'gmt+01:00';
+        if (lower.startsWith('cest-2') || lower.startsWith('cst-2:')) return 'gmt+02:00';
+        return 'auto';
+    }
+
     function toggleTimeSyncSource() {
         const source = document.getElementById('time-sync-source').value;
         document.getElementById('time-sync-ntp-row').hidden = source !== 'ntp';
         document.getElementById('time-sync-manual-row').hidden = source !== 'manual';
+        if (source === 'manual') {
+            const dateInput = document.getElementById('time-sync-manual-date');
+            const clockInput = document.getElementById('time-sync-manual-clock');
+            if (dateInput && !dateInput.value && clockInput && !clockInput.value) {
+                fillGlobalManualNow('both');
+            }
+        }
+    }
+
+    function fillGlobalManualNow(part = 'both') {
+        const { date, clock } = currentLocalDateAndClock();
+        if (part === 'both' || part === 'date') {
+            document.getElementById('time-sync-manual-date').value = date;
+        }
+        if (part === 'both' || part === 'clock') {
+            document.getElementById('time-sync-manual-clock').value = clock;
+        }
+    }
+
+    async function previewTimeSource(explicitSource = null) {
+        const previewEl = document.getElementById('time-sync-source-preview-values');
+        if (!previewEl) return null;
+        const selected = explicitSource || document.getElementById('time-sync-source').value;
+        const source = selected === 'ntp' ? 'ntp' : 'container';
+        const ntpServer = document.getElementById('time-sync-ntp').value.trim();
+        previewEl.textContent = 'Pobieranie czasu ze źródła…';
+        try {
+            const params = new URLSearchParams({ source });
+            if (source === 'ntp' && ntpServer) params.set('ntp_server', ntpServer);
+            const response = await fetch(`/api/time-sync/source-preview?${params.toString()}`, { cache: 'no-store' });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                previewEl.textContent = body.detail || 'Nie udało się pobrać czasu ze źródła.';
+                return null;
+            }
+            const srcLabel = source === 'ntp' ? `NTP (${escapeTimeUiHtml(body.ntp_server)})` : 'Serwer aplikacji';
+            const seasonLabel = body.dst_active_now ? 'czas letni CEST' : 'czas zimowy CET';
+            previewEl.innerHTML = `<span>Źródło: <strong>${srcLabel}</strong></span><span>Data: <strong>${escapeTimeUiHtml(body.date)}</strong></span><span>Godzina: <strong>${escapeTimeUiHtml(body.clock)}</strong></span><span>Strefa: <strong>${escapeTimeUiHtml(body.timezone)} (${seasonLabel})</strong></span>`;
+            return body;
+        } catch (_) {
+            previewEl.textContent = 'Nie udało się połączyć z API podglądu czasu.';
+            return null;
+        }
+    }
+
+    async function pullSourceIntoManualFields(sourceType = 'container', part = 'both') {
+        const data = await previewTimeSource(sourceType);
+        if (!data) return;
+        if (part === 'both' || part === 'date') {
+            document.getElementById('time-sync-manual-date').value = data.date || '';
+        }
+        if (part === 'both' || part === 'clock') {
+            document.getElementById('time-sync-manual-clock').value = data.clock || '';
+        }
+        document.getElementById('time-sync-source').value = 'manual';
+        toggleTimeSyncSource();
     }
 
     function renderTimeSyncTargets() {
@@ -1050,7 +1441,7 @@
         if (!deviceDatabase.length) { list.textContent = 'Brak dołączonych urządzeń.'; return; }
         list.innerHTML = deviceDatabase.map(device => {
             const key = `${device.type}:${device.id}`;
-            return `<label class="settings-checkbox"><input type="checkbox" value="${key}" ${timeSyncSelectedKeys.has(key) ? 'checked' : ''} onchange="toggleTimeSyncTarget(this)"> ${device.name} (${device.ip}) — ${device.type === 'camera' ? 'kamera' : 'rejestrator'}</label>`;
+            return `<label class="settings-checkbox"><input type="checkbox" value="${key}" ${timeSyncSelectedKeys.has(key) ? 'checked' : ''} onchange="toggleTimeSyncTarget(this)"> ${escapeTimeUiHtml(device.name)} (${escapeTimeUiHtml(device.ip)}) — ${device.type === 'camera' ? 'kamera' : 'rejestrator'}</label>`;
         }).join('');
     }
 
@@ -1067,15 +1458,31 @@
             document.getElementById('time-sync-source').value = settings.source;
             document.getElementById('time-sync-ntp').value = settings.ntp_server || '';
             if (settings.manual_time) {
-                const manual = new Date(settings.manual_time);
-                const pad = value => String(value).padStart(2, '0');
-                document.getElementById('time-sync-manual').value = `${manual.getFullYear()}-${pad(manual.getMonth() + 1)}-${pad(manual.getDate())}T${pad(manual.getHours())}:${pad(manual.getMinutes())}`;
-            } else document.getElementById('time-sync-manual').value = '';
+                const raw = String(settings.manual_time).trim();
+                const isoMatch = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)/);
+                if (isoMatch && !raw.endsWith('Z') && !/[+-]\d{2}:\d{2}$/.test(raw)) {
+                    document.getElementById('time-sync-manual-date').value = isoMatch[1];
+                    document.getElementById('time-sync-manual-clock').value = isoMatch[2].length === 5 ? `${isoMatch[2]}:00` : isoMatch[2];
+                } else {
+                    const manual = new Date(raw);
+                    if (!Number.isNaN(manual.getTime())) {
+                        document.getElementById('time-sync-manual-date').value = `${manual.getFullYear()}-${padTime2(manual.getMonth() + 1)}-${padTime2(manual.getDate())}`;
+                        document.getElementById('time-sync-manual-clock').value = `${padTime2(manual.getHours())}:${padTime2(manual.getMinutes())}:${padTime2(manual.getSeconds())}`;
+                    }
+                }
+            } else {
+                document.getElementById('time-sync-manual-date').value = '';
+                document.getElementById('time-sync-manual-clock').value = '';
+            }
             document.getElementById('time-sync-interval').value = settings.interval_minutes;
             document.getElementById('time-sync-enabled').checked = settings.enabled;
+            const dstBox = document.getElementById('time-sync-dst-enabled');
+            if (dstBox) dstBox.checked = settings.dst_enabled !== false;
             timeSyncSelectedKeys = new Set(settings.target_keys || []);
             document.getElementById('time-sync-target-mode').value = timeSyncSelectedKeys.size ? 'devices' : 'all';
-            toggleTimeSyncSource(); renderTimeSyncTargets();
+            toggleTimeSyncSource();
+            renderTimeSyncTargets();
+            previewTimeSource();
         } catch (_) {}
     }
 
@@ -1088,32 +1495,137 @@
         return category?.system ? [] : (category?.device_keys || []);
     }
 
+    function composeGlobalManualTime() {
+        const dateVal = document.getElementById('time-sync-manual-date').value.trim();
+        let clockVal = document.getElementById('time-sync-manual-clock').value.trim();
+        if (!dateVal && !clockVal) return '';
+        const fallback = currentLocalDateAndClock();
+        const finalDate = dateVal || fallback.date;
+        if (!clockVal) clockVal = fallback.clock;
+        else if (clockVal.split(':').length === 2) clockVal += ':00';
+        return `${finalDate}T${clockVal}`;
+    }
+
     async function saveTimeSyncSettings() {
         const status = document.getElementById('time-sync-status');
-        const payload = { source: document.getElementById('time-sync-source').value,
+        const source = document.getElementById('time-sync-source').value;
+        const payload = {
+            source,
             ntp_server: document.getElementById('time-sync-ntp').value.trim(),
-            manual_time: (() => { const value = document.getElementById('time-sync-manual').value; return value ? new Date(value).toISOString() : ''; })(),
+            manual_time: source === 'manual' ? composeGlobalManualTime() : '',
             interval_minutes: Number(document.getElementById('time-sync-interval').value),
-            enabled: document.getElementById('time-sync-enabled').checked, target_keys: timeSyncTargetKeys() };
+            enabled: document.getElementById('time-sync-enabled').checked,
+            dst_enabled: document.getElementById('time-sync-dst-enabled').checked,
+            target_keys: timeSyncTargetKeys(),
+        };
         status.textContent = 'Zapisywanie…';
         const response = await fetch('/api/time-sync/settings', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
         const body = await response.json().catch(() => ({}));
-        if (!response.ok) { status.textContent = body.detail || 'Nie udało się zapisać ustawień.'; return; }
+        if (!response.ok) { status.textContent = body.detail || 'Nie udało się zapisać ustawień.'; return false; }
         timeSyncSelectedKeys = new Set(body.target_keys || []);
-        status.textContent = 'Harmonogram zapisany.';
+        status.textContent = 'Ustawienia i harmonogram zapisane.';
+        return true;
     }
 
     async function runTimeSyncNow() {
         const status = document.getElementById('time-sync-status');
-        await saveTimeSyncSettings();
-        if (status.textContent !== 'Harmonogram zapisany.') return;
-        status.textContent = 'Synchronizacja trwa…';
+        const saved = await saveTimeSyncSettings();
+        if (!saved) return;
+        status.textContent = 'Synchronizacja i weryfikacja zegarów w toku…';
         const response = await fetch('/api/time-sync/run', {method:'POST'});
         const body = await response.json().catch(() => ({}));
         if (!response.ok) { status.textContent = body.detail || 'Synchronizacja nie powiodła się.'; return; }
         const tally = body.results.reduce((acc, result) => { acc[result.status] = (acc[result.status] || 0) + 1; return acc; }, {});
         const details = body.results.filter(result => result.status !== 'ok').map(result => `${result.name}: ${result.detail}`).join(' ');
-        status.textContent = `Zakończono: ${tally.ok || 0} zaktualizowano, ${tally.unsupported || 0} rejestratorów bez zapisu, ${tally.error || 0} błędów.${details ? ' ' + details : ''}`;
+        const unsupportedPart = tally.unsupported ? `, ${tally.unsupported} nieobsługiwanych` : '';
+        const dstNote = body.dst_enabled ? 'DST: włączony' : 'DST: wyłączony';
+        status.textContent = `Zakończono (${dstNote}): ${tally.ok || 0} zaktualizowano${unsupportedPart}, ${tally.error || 0} błędów.${details ? ' ' + details : ''}`;
+        await loadAllDevicesTimeOverview(true);
+    }
+
+    async function loadAllDevicesTimeOverview(silentStatus = false) {
+        const wrap = document.getElementById('time-sync-overview-wrap');
+        const tbody = document.getElementById('time-sync-overview-body');
+        const status = document.getElementById('time-sync-status');
+        if (!wrap || !tbody) return;
+        if (!silentStatus) status.textContent = 'Odczytywanie zegarów ze wszystkich urządzeń…';
+        try {
+            const response = await fetch('/api/time-sync/devices', { cache: 'no-store' });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                if (!silentStatus) status.textContent = body.detail || 'Nie udało się odczytać czasu urządzeń.';
+                return;
+            }
+            wrap.hidden = false;
+            if (!body.devices || !body.devices.length) {
+                tbody.innerHTML = '<tr><td colspan="7" class="devices-result-empty">Brak zarejestrowanych urządzeń.</td></tr>';
+            } else {
+                tbody.innerHTML = body.devices.map(item => {
+                    const typeBadge = item.type === 'camera' ? 'Kamera' : 'Rejestrator';
+                    if (item.status !== 'ok' || !item.time) {
+                        return `<tr>
+                            <td><strong>${escapeTimeUiHtml(item.name)}</strong><div style="font-size:11px; color:#999;">${escapeTimeUiHtml(item.ip)} · ${typeBadge}</div></td>
+                            <td colspan="4" style="color:#f2b8b5;">${escapeTimeUiHtml(item.detail || 'Brak odpowiedzi zegara')}</td>
+                            <td><span class="time-badge time-badge-err">Błąd</span></td>
+                            <td><button type="button" class="btn-compact" onclick="openDeviceConfig('${item.type}', ${item.id})">⋯ Otwórz</button></td>
+                        </tr>`;
+                    }
+                    const t = item.time;
+                    const drift = formatDriftBadge(t.drift_seconds);
+                    const dstLabel = formatDstLabel(t);
+                    const dstBadgeClass = t.dst_supported === false ? 'time-badge-neutral' : (t.dst_enabled ? 'time-badge-ok' : 'time-badge-neutral');
+                    const tzText = (t.timezone || '—').toUpperCase();
+                    const ntpHint = typeof t.ntp_enabled === 'boolean' ? (t.ntp_enabled ? `NTP: ${t.ntp_server || 'wł.'}` : 'NTP: wył.') : (item.protocol || '');
+                    const safeDate = escapeTimeUiHtml(t.date || '');
+                    const safeClock = escapeTimeUiHtml(t.clock || '');
+                    return `<tr>
+                        <td><strong>${escapeTimeUiHtml(item.name)}</strong><div style="font-size:11px; color:#999;">${escapeTimeUiHtml(item.ip)} · ${typeBadge} · ${escapeTimeUiHtml(ntpHint)}</div></td>
+                        <td class="mono">${safeDate || '—'}</td>
+                        <td class="mono">${safeClock || '—'}</td>
+                        <td class="mono">${escapeTimeUiHtml(tzText)}</td>
+                        <td><span class="time-badge ${dstBadgeClass}">${escapeTimeUiHtml(dstLabel)}</span></td>
+                        <td><span class="time-badge ${drift.cls}">${escapeTimeUiHtml(drift.text)}</span></td>
+                        <td style="white-space:nowrap;">
+                            <button type="button" class="btn-compact" title="Skopiuj datę i czas tego urządzenia do pól ręcznych" onclick="copyOverviewTimeToManual('${safeDate}', '${safeClock}')">📥 Do pól</button>
+                            <button type="button" class="btn-compact" title="Synchronizuj czas tego urządzenia" onclick="quickSyncSingleDevice('${item.type}', ${item.id}, '${escapeTimeUiHtml(item.name)}')">⚡ Sync</button>
+                            <button type="button" class="btn-compact" title="Pełna konfiguracja daty, czasu i DST" onclick="openDeviceConfig('${item.type}', ${item.id})">⋯</button>
+                        </td>
+                    </tr>`;
+                }).join('');
+            }
+            if (!silentStatus && body.reference) {
+                status.textContent = `Odczytano stan ${body.devices.length} urządzeń (czas odniesienia: ${body.reference.date} ${body.reference.clock}, ${body.reference.timezone}).`;
+            }
+        } catch (_) {
+            if (!silentStatus) status.textContent = 'Nie udało się pobrać stanu zegarów urządzeń.';
+        }
+    }
+
+    function copyOverviewTimeToManual(dateVal, clockVal) {
+        if (dateVal) document.getElementById('time-sync-manual-date').value = dateVal;
+        if (clockVal) document.getElementById('time-sync-manual-clock').value = clockVal;
+        document.getElementById('time-sync-source').value = 'manual';
+        toggleTimeSyncSource();
+        const status = document.getElementById('time-sync-status');
+        if (status) status.textContent = `Pobrano do pól ręcznych: ${dateVal} ${clockVal}.`;
+    }
+
+    async function quickSyncSingleDevice(type, id, name) {
+        const status = document.getElementById('time-sync-status');
+        const dstEnabled = document.getElementById('time-sync-dst-enabled')?.checked ?? true;
+        if (status) status.textContent = `Synchronizowanie ${name}…`;
+        const response = await fetch(`/api/devices/${type}/${id}/time/sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'auto', dst_enabled: dstEnabled }),
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            if (status) status.textContent = `${name}: ${body.detail || 'Błąd synchronizacji.'}`;
+            return;
+        }
+        if (status) status.textContent = `Zaktualizowano ${name}: ${body.time?.date || ''} ${body.time?.clock || ''} (${(body.time?.timezone || '').toUpperCase()}, DST: ${formatDstLabel(body.time)}).`;
+        await loadAllDevicesTimeOverview(true);
     }
 
     async function refreshChannelStatus() {
@@ -1166,13 +1678,484 @@
     function toggleNvrSelection(dvrId) {
         toggleDeviceSelection('nvr', dvrId);
     }
+    function resetDeviceTimeReadout() {
+        document.getElementById('device-read-date').textContent = '—';
+        document.getElementById('device-read-clock').textContent = '—';
+        document.getElementById('device-read-tz').textContent = '—';
+        document.getElementById('device-read-dst').textContent = '—';
+        const badge = document.getElementById('device-time-drift-badge');
+        badge.className = 'time-badge time-badge-neutral';
+        badge.textContent = 'Odczytywanie…';
+        document.getElementById('device-time-readout-meta').textContent = 'Pobieranie aktualnego czasu z urządzenia…';
+        document.getElementById('device-time-date').value = '';
+        document.getElementById('device-time-clock').value = '';
+        document.getElementById('device-time-tz').value = 'auto';
+        const dstInput = document.getElementById('device-time-dst');
+        dstInput.disabled = false;
+        dstInput.checked = document.getElementById('time-sync-dst-enabled')?.checked ?? true;
+    }
+
+    function renderDeviceTimeReadout(sourceName, timeInfo, fillPart = 'both') {
+        if (!timeInfo) return;
+        document.getElementById('device-read-date').textContent = timeInfo.date || '—';
+        document.getElementById('device-read-clock').textContent = timeInfo.clock || '—';
+        document.getElementById('device-read-tz').textContent = (timeInfo.timezone || '—').toUpperCase();
+        document.getElementById('device-read-dst').textContent = formatDstLabel(timeInfo);
+
+        const drift = formatDriftBadge(timeInfo.drift_seconds);
+        const badge = document.getElementById('device-time-drift-badge');
+        badge.className = `time-badge ${drift.cls}`;
+        badge.textContent = drift.text;
+
+        const metaParts = [];
+        if (sourceName) metaParts.push(`Protokół: ${sourceName}`);
+        if (typeof timeInfo.ntp_enabled === 'boolean') {
+            metaParts.push(timeInfo.ntp_enabled
+                ? `Wewnętrzny NTP: włączony${timeInfo.ntp_server ? ` (${timeInfo.ntp_server})` : ''}`
+                : 'Wewnętrzny NTP: wyłączony');
+        }
+        document.getElementById('device-time-readout-meta').textContent = metaParts.join(' · ') || 'Odczytano bezpośrednio z urządzenia.';
+
+        if ((fillPart === 'both' || fillPart === 'date') && timeInfo.date) {
+            document.getElementById('device-time-date').value = timeInfo.date;
+        }
+        if ((fillPart === 'both' || fillPart === 'clock') && timeInfo.clock) {
+            document.getElementById('device-time-clock').value = timeInfo.clock;
+        }
+        if (fillPart === 'both') {
+            const tzSelect = document.getElementById('device-time-tz');
+            const normalized = normalizeGmtOptionValue(timeInfo.timezone);
+            if ([...tzSelect.options].some(opt => opt.value === normalized)) {
+                tzSelect.value = normalized;
+            }
+            const dstInput = document.getElementById('device-time-dst');
+            if (timeInfo.dst_supported === false) {
+                dstInput.checked = false;
+                dstInput.disabled = true;
+            } else {
+                dstInput.disabled = false;
+                if (typeof timeInfo.dst_enabled === 'boolean') {
+                    dstInput.checked = timeInfo.dst_enabled;
+                }
+            }
+        }
+    }
+
+    function fillDeviceModalNow(part = 'both') {
+        const { date, clock } = currentLocalDateAndClock();
+        if (part === 'both' || part === 'date') {
+            document.getElementById('device-time-date').value = date;
+        }
+        if (part === 'both' || part === 'clock') {
+            document.getElementById('device-time-clock').value = clock;
+        }
+        const status = document.getElementById('device-time-status');
+        if (status) status.textContent = 'Wstawiono bieżący czas lokalny do pól edycji.';
+    }
+
+    let managedNvrChannelsState = { dvrId: null, channels: [], supportedProtocols: ['QUVII', 'Kenik', 'onvif', 'rtsp'] };
+    let activeChannelLoadToken = 0;
+
+    function formatChannelDeltaText(deltaSeconds) {
+        if (typeof deltaSeconds !== 'number' || Number.isNaN(deltaSeconds)) return '';
+        const abs = Math.abs(deltaSeconds);
+        const sign = deltaSeconds > 0 ? '+' : (deltaSeconds < 0 ? '−' : '');
+        if (abs < 60) return `${sign}${abs} s`;
+        if (abs < 3600) return `${sign}${Math.floor(abs / 60)} min ${abs % 60} s`;
+        const hrs = Math.floor(abs / 3600);
+        const mins = Math.floor((abs % 3600) / 60);
+        const secs = abs % 60;
+        return `${sign}${hrs} godz. ${mins} min${secs ? ` ${secs} s` : ''}`;
+    }
+
+    function channelDropdownLabel(ch) {
+        const stateText = ch.connected ? 'połączona' : (ch.ip ? 'offline' : 'nieprzypisany');
+        const ipPart = ch.ip ? `${ch.ip} · ` : '';
+        return `Kanał ${ch.channel_number} — ${ch.name || `Kanał ${ch.channel_number}`} (${ipPart}${stateText})`;
+    }
+
+    function resetNvrChannelEditorUi() {
+        activeChannelLoadToken += 1;
+        managedNvrChannelsState = { dvrId: null, channels: [], supportedProtocols: ['QUVII', 'Kenik', 'onvif', 'rtsp'] };
+        document.getElementById('nvr-channel-select').innerHTML = '<option value="">Ładowanie listy kanałów…</option>';
+        const connBadge = document.getElementById('ch-edit-conn-badge');
+        connBadge.className = 'time-badge time-badge-neutral';
+        connBadge.textContent = '…';
+        document.getElementById('ch-edit-thumb-img').hidden = true;
+        document.getElementById('ch-edit-thumb-img').removeAttribute('src');
+        document.getElementById('ch-edit-thumb-placeholder').hidden = false;
+        document.getElementById('ch-edit-thumb-placeholder').textContent = 'Ładowanie informacji o kanale…';
+        document.getElementById('ch-edit-name').value = '';
+        document.getElementById('ch-edit-ip').value = '';
+        document.getElementById('ch-edit-port').value = '34567';
+        document.getElementById('ch-edit-user').value = 'admin';
+        document.getElementById('ch-edit-pass').value = '';
+        document.getElementById('ch-edit-timesync').checked = true;
+        document.getElementById('ch-edit-osd-time').checked = false;
+        document.getElementById('ch-edit-osd-name').checked = false;
+        document.getElementById('ch-edit-osd-time').disabled = true;
+        document.getElementById('ch-edit-osd-name').disabled = true;
+        document.getElementById('ch-edit-cam-clock').textContent = '—';
+        document.getElementById('ch-edit-nvr-clock').textContent = '—';
+        document.getElementById('ch-edit-time-mismatch').hidden = true;
+        document.getElementById('ch-edit-time-status').textContent = '';
+        document.getElementById('ch-edit-meta').textContent = '';
+        document.getElementById('ch-edit-status').textContent = '';
+    }
+
+    function populateChannelProtocolOptions(protocols, selectedProto) {
+        const select = document.getElementById('ch-edit-protocol');
+        const list = [...(protocols || ['QUVII', 'Kenik', 'onvif', 'rtsp'])];
+        if (selectedProto && !list.some(p => p.toLowerCase() === selectedProto.toLowerCase())) {
+            list.unshift(selectedProto);
+        }
+        select.innerHTML = list.map(proto => `<option value="${escapeTimeUiHtml(proto)}">${escapeTimeUiHtml(proto.toUpperCase())}</option>`).join('');
+        const match = list.find(p => p.toLowerCase() === String(selectedProto || '').toLowerCase());
+        if (match) select.value = match;
+    }
+
+    function applyChannelFormValues(ch) {
+        document.getElementById('ch-edit-heading').textContent = `Parametry kanału ${ch.channel_number}`;
+        document.getElementById('ch-edit-name').value = ch.name || '';
+        document.getElementById('ch-edit-ip').value = ch.ip || '';
+        document.getElementById('ch-edit-port').value = ch.port || 34567;
+        document.getElementById('ch-edit-user').value = ch.user || 'admin';
+        document.getElementById('ch-edit-pass').value = '';
+        document.getElementById('ch-edit-pass').placeholder = ch.has_password
+            ? 'Zapisane w NVR — pozostaw puste, aby nie zmieniać'
+            : 'Wpisz hasło kamery';
+        document.getElementById('ch-edit-timesync').checked = ch.timesync !== false;
+        populateChannelProtocolOptions(managedNvrChannelsState.supportedProtocols, ch.protocol);
+
+        const connBadge = document.getElementById('ch-edit-conn-badge');
+        if (ch.connected) {
+            connBadge.className = 'time-badge time-badge-ok';
+            connBadge.textContent = 'Połączona';
+        } else if (ch.ip) {
+            connBadge.className = 'time-badge time-badge-err';
+            connBadge.textContent = 'Offline';
+        } else {
+            connBadge.className = 'time-badge time-badge-neutral';
+            connBadge.textContent = 'Nieprzypisany';
+        }
+
+        const metaParts = [];
+        if (ch.model) metaParts.push(`Model: ${ch.model}`);
+        if (ch.main_resolution) metaParts.push(`Główny: ${ch.main_resolution}`);
+        if (ch.sub_resolution) metaParts.push(`Pomocniczy: ${ch.sub_resolution}`);
+        document.getElementById('ch-edit-meta').textContent = metaParts.join(' · ');
+
+        const osdBadge = document.getElementById('ch-edit-osd-badge');
+        const osdTime = document.getElementById('ch-edit-osd-time');
+        const osdName = document.getElementById('ch-edit-osd-name');
+        if (ch.osd_supported) {
+            osdTime.disabled = false;
+            osdName.disabled = false;
+            osdTime.checked = Boolean(ch.osd_show_time);
+            osdName.checked = Boolean(ch.osd_show_name);
+            osdBadge.className = 'time-badge time-badge-ok';
+            osdBadge.textContent = 'Aktywne OSD';
+        } else if (ch.osd_supported === false) {
+            osdTime.disabled = true;
+            osdName.disabled = true;
+            osdTime.checked = false;
+            osdName.checked = false;
+            osdBadge.className = 'time-badge time-badge-neutral';
+            osdBadge.textContent = 'Brak OSD';
+        } else {
+            osdBadge.className = 'time-badge time-badge-neutral';
+            osdBadge.textContent = 'Odczyt OSD…';
+        }
+    }
+
+    async function loadNvrManagedChannels(dvrId, keepChannelNumber = null) {
+        const select = document.getElementById('nvr-channel-select');
+        const status = document.getElementById('ch-edit-status');
+        try {
+            const response = await fetch(`/api/dvrs/${dvrId}/channels/manage`, { cache: 'no-store' });
+            const body = await response.json().catch(() => ({}));
+            if (!configuringDevice || configuringDevice.type !== 'nvr' || configuringDevice.id !== dvrId) return;
+            if (!response.ok) {
+                select.innerHTML = '<option value="">Błąd odczytu kanałów</option>';
+                status.textContent = body.detail || 'Nie udało się pobrać listy kanałów z rejestratora.';
+                return;
+            }
+            managedNvrChannelsState = {
+                dvrId,
+                recorderOnline: body.recorder_online !== false,
+                channels: body.channels || [],
+                supportedProtocols: body.supported_protocols || ['QUVII', 'Kenik', 'onvif', 'rtsp'],
+            };
+            if (body.recorder_online === false) {
+                status.textContent = 'Rejestrator jest obecnie offline — pokazano zapisaną listę kanałów.';
+            }
+            if (!managedNvrChannelsState.channels.length) {
+                select.innerHTML = '<option value="">Brak kanałów w rejestratorze</option>';
+                return;
+            }
+            select.innerHTML = managedNvrChannelsState.channels
+                .map(ch => `<option value="${ch.channel_number}">${escapeTimeUiHtml(channelDropdownLabel(ch))}</option>`)
+                .join('');
+            const preferred = (
+                (keepChannelNumber && managedNvrChannelsState.channels.find(c => c.channel_number === Number(keepChannelNumber)))
+                || managedNvrChannelsState.channels.find(c => c.connected)
+                || managedNvrChannelsState.channels[0]
+            );
+            select.value = String(preferred.channel_number);
+            await selectNvrManagedChannel(preferred.channel_number);
+        } catch (_) {
+            select.innerHTML = '<option value="">Błąd połączenia z rejestratorem</option>';
+        }
+    }
+
+    async function reloadNvrManagedChannels() {
+        if (!configuringDevice || configuringDevice.type !== 'nvr') return;
+        const currentCh = Number(document.getElementById('nvr-channel-select').value) || null;
+        await loadNvrManagedChannels(configuringDevice.id, currentCh);
+    }
+
+    async function selectNvrManagedChannel(channelNumber) {
+        if (!configuringDevice || configuringDevice.type !== 'nvr') return;
+        const chNum = Number(channelNumber);
+        if (!chNum) return;
+        const dvrId = configuringDevice.id;
+        const token = ++activeChannelLoadToken;
+        document.getElementById('ch-edit-status').textContent = '';
+        document.getElementById('ch-edit-time-status').textContent = '';
+
+        const cached = managedNvrChannelsState.channels.find(c => c.channel_number === chNum);
+        if (cached) {
+            applyChannelFormValues(cached);
+        }
+
+        // Load substream thumbnail if connected (or if IP configured)
+        if (cached && cached.connected) {
+            refreshSelectedChannelThumbnail(token);
+        } else {
+            const img = document.getElementById('ch-edit-thumb-img');
+            const ph = document.getElementById('ch-edit-thumb-placeholder');
+            img.hidden = true;
+            img.removeAttribute('src');
+            ph.hidden = false;
+            ph.textContent = cached && cached.ip
+                ? 'Kamera niepodłączona (offline) — miniatura z kanału pomocniczego niedostępna.'
+                : 'Kanał nieprzypisany — wpisz adres IP, login i hasło kamery.';
+        }
+
+        if (managedNvrChannelsState.recorderOnline === false) {
+            const badge = document.getElementById('ch-edit-time-badge');
+            badge.className = 'time-badge time-badge-err';
+            badge.textContent = 'Rejestrator offline';
+            document.getElementById('ch-edit-osd-badge').textContent = 'Offline';
+            return;
+        }
+
+        // Fetch full channel detail (live OSD checkboxes) + camera vs NVR clock check in parallel
+        const detailPromise = fetch(`/api/dvrs/${dvrId}/channels/${chNum}/detail`, { cache: 'no-store' })
+            .then(async res => ({ ok: res.ok, body: await res.json().catch(() => ({})) }))
+            .catch(() => ({ ok: false, body: {} }));
+
+        checkSelectedChannelCameraTime(token);
+
+        const detailRes = await detailPromise;
+        if (token !== activeChannelLoadToken || !configuringDevice || configuringDevice.id !== dvrId) return;
+        if (detailRes.ok && detailRes.body.channel) {
+            const updatedCh = detailRes.body.channel;
+            const idx = managedNvrChannelsState.channels.findIndex(c => c.channel_number === chNum);
+            if (idx !== -1) managedNvrChannelsState.channels[idx] = updatedCh;
+            applyChannelFormValues(updatedCh);
+            if (updatedCh.connected && document.getElementById('ch-edit-thumb-img').hidden) {
+                refreshSelectedChannelThumbnail(token);
+            }
+        }
+    }
+
+    function refreshSelectedChannelThumbnail(expectedToken = null) {
+        if (!configuringDevice || configuringDevice.type !== 'nvr') return;
+        const chNum = Number(document.getElementById('nvr-channel-select').value);
+        if (!chNum) return;
+        const dvrId = configuringDevice.id;
+        const token = expectedToken || activeChannelLoadToken;
+        const img = document.getElementById('ch-edit-thumb-img');
+        const ph = document.getElementById('ch-edit-thumb-placeholder');
+        ph.hidden = false;
+        ph.textContent = 'Pobieranie miniatury z kanału pomocniczego…';
+        img.hidden = true;
+
+        const probeUrl = `/api/dvrs/${dvrId}/channels/${chNum}/thumbnail?t=${Date.now()}`;
+        img.onload = () => {
+            if (token !== activeChannelLoadToken) return;
+            ph.hidden = true;
+            img.hidden = false;
+        };
+        img.onerror = () => {
+            if (token !== activeChannelLoadToken) return;
+            img.hidden = true;
+            ph.hidden = false;
+            ph.textContent = 'Brak obrazu ze strumienia pomocniczego (kamera offline lub brak podstrumienia).';
+        };
+        img.src = probeUrl;
+    }
+
+    function renderChannelCameraClockComparison(body) {
+        const badge = document.getElementById('ch-edit-time-badge');
+        const camEl = document.getElementById('ch-edit-cam-clock');
+        const nvrEl = document.getElementById('ch-edit-nvr-clock');
+        const alertEl = document.getElementById('ch-edit-time-mismatch');
+        const syncBtn = document.getElementById('ch-edit-sync-time-btn');
+
+        const nvrStr = body.nvr_time ? `${body.nvr_time.date || ''} ${body.nvr_time.clock || ''}`.trim() : '—';
+        nvrEl.textContent = nvrStr || '—';
+
+        if (!body.configured) {
+            camEl.textContent = 'brak kamery';
+            badge.className = 'time-badge time-badge-neutral';
+            badge.textContent = 'Brak IP';
+            alertEl.hidden = true;
+            syncBtn.disabled = true;
+            return;
+        }
+        syncBtn.disabled = false;
+
+        if (!body.camera_time) {
+            camEl.textContent = 'brak bezpośredniego odczytu';
+            badge.className = 'time-badge time-badge-neutral';
+            badge.textContent = body.timesync ? 'Sync przez NVR' : 'Brak odczytu';
+            alertEl.hidden = true;
+            document.getElementById('ch-edit-time-status').textContent = body.camera_error || '';
+            return;
+        }
+
+        const camStr = `${body.camera_time.date || ''} ${body.camera_time.clock || ''}`.trim();
+        camEl.textContent = `${camStr}${body.camera_protocol ? ` (${body.camera_protocol})` : ''}`;
+        const deltaText = formatChannelDeltaText(body.delta_seconds);
+
+        if (body.mismatch) {
+            badge.className = 'time-badge time-badge-err';
+            badge.textContent = `⚠ Różnica ${deltaText}`;
+            alertEl.hidden = false;
+            alertEl.textContent = `⚠ Uwaga: kamera ma inny czas niż rejestrator (odchyłka: ${deltaText}). Kliknij „Ustaw czas kamery z rejestratora”, aby wyrównać zegar.`;
+        } else {
+            badge.className = 'time-badge time-badge-ok';
+            badge.textContent = `✓ Zgodny (${body.delta_seconds === 0 ? '0 s' : deltaText})`;
+            alertEl.hidden = true;
+        }
+    }
+
+    async function checkSelectedChannelCameraTime(expectedToken = null) {
+        if (!configuringDevice || configuringDevice.type !== 'nvr') return;
+        const chNum = Number(document.getElementById('nvr-channel-select').value);
+        if (!chNum) return;
+        const dvrId = configuringDevice.id;
+        const token = expectedToken || activeChannelLoadToken;
+        const badge = document.getElementById('ch-edit-time-badge');
+        badge.className = 'time-badge time-badge-neutral';
+        badge.textContent = 'Sprawdzanie…';
+        document.getElementById('ch-edit-time-mismatch').hidden = true;
+        try {
+            const response = await fetch(`/api/dvrs/${dvrId}/channels/${chNum}/time`, { cache: 'no-store' });
+            const body = await response.json().catch(() => ({}));
+            if (token !== activeChannelLoadToken || !configuringDevice || configuringDevice.id !== dvrId) return;
+            if (!response.ok) {
+                badge.className = 'time-badge time-badge-err';
+                badge.textContent = 'Błąd';
+                document.getElementById('ch-edit-time-status').textContent = body.detail || 'Nie udało się porównać czasu.';
+                return;
+            }
+            renderChannelCameraClockComparison(body);
+        } catch (_) {
+            if (token !== activeChannelLoadToken) return;
+            badge.className = 'time-badge time-badge-err';
+            badge.textContent = 'Błąd sieci';
+        }
+    }
+
+    async function syncSelectedChannelCameraTime() {
+        if (!configuringDevice || configuringDevice.type !== 'nvr') return;
+        const chNum = Number(document.getElementById('nvr-channel-select').value);
+        if (!chNum) return;
+        const dvrId = configuringDevice.id;
+        const status = document.getElementById('ch-edit-time-status');
+        const typedPassword = document.getElementById('ch-edit-pass').value;
+        status.textContent = 'Synchronizowanie zegara kamery z czasem rejestratora…';
+        try {
+            const response = await fetch(`/api/dvrs/${dvrId}/channels/${chNum}/time/sync`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: typedPassword }),
+            });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                status.textContent = body.detail || 'Nie udało się ustawić czasu kamery.';
+                return;
+            }
+            renderChannelCameraClockComparison(body);
+            status.textContent = '✓ Ustawiono i zweryfikowano czas kamery zgodnie z rejestratorem.';
+        } catch (_) {
+            status.textContent = 'Błąd połączenia podczas synchronizacji czasu kamery.';
+        }
+    }
+
+    async function saveSelectedNvrChannel() {
+        if (!configuringDevice || configuringDevice.type !== 'nvr') return;
+        const chNum = Number(document.getElementById('nvr-channel-select').value);
+        if (!chNum) return;
+        const dvrId = configuringDevice.id;
+        const status = document.getElementById('ch-edit-status');
+        const osdTime = document.getElementById('ch-edit-osd-time');
+        const osdName = document.getElementById('ch-edit-osd-name');
+        const payload = {
+            name: document.getElementById('ch-edit-name').value.trim(),
+            ip: document.getElementById('ch-edit-ip').value.trim(),
+            port: Number(document.getElementById('ch-edit-port').value) || 34567,
+            user: document.getElementById('ch-edit-user').value.trim() || 'admin',
+            password: document.getElementById('ch-edit-pass').value,
+            protocol: document.getElementById('ch-edit-protocol').value,
+            timesync: document.getElementById('ch-edit-timesync').checked,
+            osd_show_time: osdTime.disabled ? null : osdTime.checked,
+            osd_show_name: osdName.disabled ? null : osdName.checked,
+        };
+        status.textContent = `Zapisywanie konfiguracji kanału ${chNum} w rejestratorze…`;
+        try {
+            const response = await fetch(`/api/dvrs/${dvrId}/channels/${chNum}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                status.textContent = body.detail || 'Nie udało się zapisać zmian kanału.';
+                return;
+            }
+            if (body.channel) {
+                const idx = managedNvrChannelsState.channels.findIndex(c => c.channel_number === chNum);
+                if (idx !== -1) managedNvrChannelsState.channels[idx] = body.channel;
+                const select = document.getElementById('nvr-channel-select');
+                const opt = select.querySelector(`option[value="${chNum}"]`);
+                if (opt) opt.textContent = channelDropdownLabel(body.channel);
+                applyChannelFormValues(body.channel);
+                if (body.channel.connected || body.channel.ip) {
+                    refreshSelectedChannelThumbnail();
+                    checkSelectedChannelCameraTime();
+                }
+            }
+            status.textContent = `✓ Zapisano ustawienia kanału ${chNum} (kamera, nazwa i nakładki OSD).`;
+            await refreshDvrList();
+            await refreshChannelStatus();
+        } catch (_) {
+            status.textContent = 'Błąd połączenia podczas zapisywania kanału.';
+        }
+    }
+
     async function openDeviceConfig(type, id) {
         const response = await fetch(`/api/devices/${type}/${id}/config`);
         if (!response.ok) { const error = await response.json(); return alert(error.detail || 'Nie udało się pobrać konfiguracji.'); }
         const data = await response.json();
         configuringDevice = data;
+        const modal = document.getElementById('device-config-modal');
+        modal.classList.toggle('is-nvr', data.type === 'nvr');
         document.getElementById('device-config-title').textContent = `Konfiguracja: ${data.name}`;
-        document.getElementById('device-config-type').textContent = data.type === 'nvr' ? 'Rejestrator — przy zapisie odświeżymy listę kanałów.' : 'Kamera — przy zapisie sprawdzimy połączenie RTSP.';
+        document.getElementById('device-config-type').textContent = data.type === 'nvr' ? 'Rejestrator — edytuj kanały poniżej lub zapisz parametry połączenia NVR.' : 'Kamera — przy zapisie sprawdzimy połączenie RTSP.';
         document.getElementById('config-name').value = data.name;
         document.getElementById('config-ip').value = data.ip;
         document.getElementById('config-port').value = data.port;
@@ -1187,26 +2170,101 @@
         document.getElementById('config-rtsp-row').hidden = data.type !== 'camera';
         const syncBtn = document.getElementById('config-sync-names-btn');
         if (syncBtn) syncBtn.hidden = data.type !== 'nvr';
+        const channelGroup = document.getElementById('nvr-channel-editor-group');
+        if (channelGroup) {
+            channelGroup.hidden = data.type !== 'nvr';
+            if (data.type === 'nvr') {
+                channelGroup.open = true;
+                resetNvrChannelEditorUi();
+            }
+        }
         document.getElementById('device-config-status').textContent = '';
-        document.getElementById('device-config-modal').hidden = false;
+        const timeStatus = document.getElementById('device-time-status');
+        if (timeStatus) timeStatus.textContent = '';
+        resetDeviceTimeReadout();
+        modal.hidden = false;
+        readDeviceTime('both', true);
+        if (data.type === 'nvr') {
+            loadNvrManagedChannels(data.id);
+        }
     }
     function closeDeviceConfig() {
-        document.getElementById('device-config-modal').hidden = true;
+        activeChannelLoadToken += 1;
+        const modal = document.getElementById('device-config-modal');
+        modal.hidden = true;
+        modal.classList.remove('is-nvr');
         configuringDevice = null;
     }
-    async function readDeviceTime() {
+    async function readDeviceTime(fillPart = 'both', silentStatus = false) {
         if (!configuringDevice) return;
-        const status = document.getElementById('device-time-status'); status.textContent = 'Odczytywanie…';
-        const response = await fetch(`/api/devices/${configuringDevice.type}/${configuringDevice.id}/time`);
-        const body = await response.json();
-        status.textContent = response.ok ? `${body.source}: ${JSON.stringify(body.time)}` : (body.detail || 'Nie udało się odczytać czasu.');
+        const targetRef = `${configuringDevice.type}:${configuringDevice.id}`;
+        const status = document.getElementById('device-time-status');
+        if (!silentStatus) status.textContent = 'Pobieranie daty i godziny z urządzenia…';
+        try {
+            const response = await fetch(`/api/devices/${configuringDevice.type}/${configuringDevice.id}/time`, { cache: 'no-store' });
+            const body = await response.json().catch(() => ({}));
+            if (!configuringDevice || `${configuringDevice.type}:${configuringDevice.id}` !== targetRef) return;
+            if (!response.ok) {
+                const badge = document.getElementById('device-time-drift-badge');
+                badge.className = 'time-badge time-badge-err';
+                badge.textContent = 'Błąd odczytu';
+                document.getElementById('device-time-readout-meta').textContent = body.detail || 'Urządzenie nie odpowiedziało na zapytanie o czas.';
+                status.textContent = body.detail || 'Nie udało się odczytać czasu.';
+                return;
+            }
+            renderDeviceTimeReadout(body.source, body.time, fillPart);
+            if (!silentStatus) {
+                const partNote = fillPart === 'date' ? 'pobrano datę do pola' : (fillPart === 'clock' ? 'pobrano godzinę do pola' : 'pobrano datę, czas, strefę i DST');
+                status.textContent = `Odczytano z urządzenia (${partNote}).`;
+            }
+        } catch (_) {
+            status.textContent = 'Błąd połączenia podczas odczytu czasu urządzenia.';
+        }
     }
-    async function syncDeviceTime() {
+    async function syncDeviceTime(mode = 'auto') {
         if (!configuringDevice) return;
-        const status = document.getElementById('device-time-status'); status.textContent = 'Ustawianie czasu…';
-        const response = await fetch(`/api/devices/${configuringDevice.type}/${configuringDevice.id}/time/sync`, {method:'POST'});
-        const body = await response.json();
-        status.textContent = response.ok ? `Zaktualizowano: ${JSON.stringify(body.time)}` : (body.detail || 'Nie udało się ustawić czasu.');
+        const status = document.getElementById('device-time-status');
+        const dstInput = document.getElementById('device-time-dst');
+        const tzValue = document.getElementById('device-time-tz').value;
+        const payload = {
+            mode: mode === 'manual' ? 'manual' : 'auto',
+            timezone_offset: mode === 'manual' ? tzValue : (tzValue === 'auto' ? '' : tzValue),
+            dst_enabled: dstInput.disabled ? null : dstInput.checked,
+        };
+        if (mode === 'manual') {
+            const dateVal = document.getElementById('device-time-date').value.trim();
+            const clockVal = document.getElementById('device-time-clock').value.trim();
+            if (!dateVal && !clockVal) {
+                status.textContent = 'Podaj ręcznie datę i/lub godzinę albo użyj przycisku pobrania.';
+                return;
+            }
+            payload.manual_date = dateVal;
+            payload.manual_clock = clockVal;
+            status.textContent = 'Zapisywanie ręcznej daty, godziny i ustawienia DST na urządzeniu…';
+        } else {
+            status.textContent = 'Automatyczna synchronizacja czasu i ustawienia DST…';
+        }
+        try {
+            const response = await fetch(`/api/devices/${configuringDevice.type}/${configuringDevice.id}/time/sync`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                status.textContent = body.detail || 'Nie udało się ustawić czasu.';
+                return;
+            }
+            renderDeviceTimeReadout(body.source, body.time, 'both');
+            const dstText = formatDstLabel(body.time);
+            status.textContent = `✓ Zapisano i zweryfikowano (${mode === 'manual' ? 'ręcznie' : 'automatycznie'}): ${body.time?.date || ''} ${body.time?.clock || ''} · ${(body.time?.timezone || '').toUpperCase()} · Czas letni (DST): ${dstText}.`;
+            const overviewWrap = document.getElementById('time-sync-overview-wrap');
+            if (overviewWrap && !overviewWrap.hidden) {
+                loadAllDevicesTimeOverview(true);
+            }
+        } catch (_) {
+            status.textContent = 'Błąd połączenia podczas zapisu czasu na urządzeniu.';
+        }
     }
     async function saveDeviceConfig(event) {
         event.preventDefault();
