@@ -94,9 +94,151 @@
             font-size: 12px;
             color: #aaa;
         }
-        .device-category { border: 1px solid #3f3f3f; border-radius: 5px; overflow: hidden; }
-        .device-category summary { cursor: pointer; padding: 8px 10px; font-size: 13px; color: #ddd; background: #292929; }
-        .device-category-actions { float: right; font-size: 11px; color: #aaa; }
+        .sidebar-search-wrap { margin-bottom: 10px; flex-shrink: 0; }
+        .sidebar-search-box { position: relative; display: flex; align-items: center; }
+        .sidebar-search-icon { position: absolute; left: 9px; color: #8c8c8c; font-size: 12px; pointer-events: none; line-height: 1; }
+        #sidebar-device-search {
+            width: 100%;
+            padding: 7px 28px 7px 28px;
+            background: #191919;
+            border: 1px solid #484848;
+            border-radius: 5px;
+            color: #fff;
+            font-size: 12.5px;
+            outline: none;
+            transition: border-color 0.15s, box-shadow 0.15s;
+        }
+        #sidebar-device-search:focus {
+            border-color: #2196f3;
+            box-shadow: 0 0 0 2px rgba(33, 150, 243, 0.18);
+        }
+        #sidebar-device-search::placeholder { color: #7e7e7e; }
+        .sidebar-search-clear {
+            position: absolute;
+            right: 4px;
+            width: 22px;
+            height: 22px;
+            padding: 0;
+            border: none;
+            border-radius: 4px;
+            background: transparent;
+            color: #aaa;
+            font-size: 13px;
+            line-height: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+        }
+        .sidebar-search-clear:hover { background: #383838; color: #fff; }
+        .sidebar-search-clear[hidden] { display: none; }
+        .sidebar-search-meta {
+            margin-top: 5px;
+            font-size: 11px;
+            color: #90caf9;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+        }
+        .sidebar-search-meta[hidden] { display: none; }
+        .search-highlight {
+            background: rgba(255, 213, 79, 0.3);
+            color: #ffe082;
+            border-radius: 2px;
+            padding: 0 1px;
+        }
+        .nvr-channel-matches {
+            margin-top: 3px;
+            font-size: 11px;
+            color: #90caf9;
+            line-height: 1.35;
+            white-space: normal;
+            word-break: break-word;
+        }
+        .device-category { border: 1px solid #3f3f3f; border-radius: 5px; overflow: hidden; flex-shrink: 0; }
+        .device-category summary {
+            position: relative;
+            list-style: none;
+            cursor: pointer;
+            padding: 8px 10px;
+            font-size: 13px;
+            color: #ddd;
+            background: #292929;
+            user-select: none;
+            -webkit-user-select: none;
+            overflow: hidden;
+            transition: background 0.15s;
+        }
+        .device-category summary::-webkit-details-marker { display: none; }
+        .device-category summary:hover { background: #313131; }
+        .category-hold-progress {
+            position: absolute;
+            inset: 0 auto 0 0;
+            width: 0%;
+            background: linear-gradient(90deg, rgba(25, 118, 210, 0.38), rgba(76, 175, 80, 0.48));
+            pointer-events: none;
+            z-index: 0;
+        }
+        .device-category-row {
+            position: relative;
+            z-index: 1;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .device-category-title-wrap {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            flex: 1;
+        }
+        .category-chevron {
+            display: inline-block;
+            font-size: 11px;
+            color: #999;
+            transition: transform 0.15s ease;
+            flex-shrink: 0;
+        }
+        .device-category[open] > summary .category-chevron {
+            transform: rotate(90deg);
+            color: #64b5f6;
+        }
+        .device-category-name {
+            font-weight: 600;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .category-hold-hint {
+            font-size: 10.5px;
+            font-weight: 600;
+            color: #c8e6c9;
+            background: rgba(20, 42, 28, 0.9);
+            border: 1px solid rgba(102, 187, 106, 0.55);
+            padding: 1px 6px;
+            border-radius: 9px;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .category-hold-hint[hidden] { display: none; }
+        .device-category-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11px;
+            color: #aaa;
+            flex-shrink: 0;
+        }
+        .device-category-actions input[type="checkbox"] {
+            width: 15px;
+            height: 15px;
+            accent-color: #4CAF50;
+            cursor: pointer;
+            margin: 0;
+        }
         .device-category .nvr-list { max-height: none; overflow: visible; padding: 6px; }
         .device-type { font-size: 10px; padding: 2px 5px; border-radius: 8px; background: #37516d; color: #d9edff; width: fit-content; }
         #view-devices { min-height: 0; }
@@ -513,6 +655,213 @@
         #download-transfer-message { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; margin-bottom: 10px; }
         #download-progress { width: 100%; accent-color: #64b5f6; }
         .download-notice-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+        .download-job-card {
+            margin: 10px 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            background: #25272b;
+            padding: 11px 14px;
+            border-radius: 6px;
+            border: 1px solid #3f4652;
+        }
+        .download-job-body { flex: 1; min-width: 0; }
+        .download-job-header {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 6px;
+        }
+        .download-job-title { font-size: 13.5px; color: #f0f0f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .download-job-stage { color: #90caf9; font-weight: 500; }
+        .download-job-pct {
+            font-family: monospace;
+            font-size: 13.5px;
+            font-weight: 700;
+            color: #9be7b0;
+            flex-shrink: 0;
+        }
+        .download-bar-track {
+            width: 100%;
+            height: 8px;
+            background: #16181b;
+            border: 1px solid #363c46;
+            border-radius: 999px;
+            overflow: hidden;
+            margin-bottom: 6px;
+        }
+        .download-bar-fill {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, #1976d2 0%, #42a5f5 60%, #66bb6a 100%);
+            border-radius: 999px;
+            transition: width 0.45s linear;
+        }
+        .download-bar-fill.queued {
+            width: 100% !important;
+            background: repeating-linear-gradient(45deg, #39424e, #39424e 8px, #2b323b 8px, #2b323b 16px);
+        }
+        .download-job-meta {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            font-size: 12px;
+            color: #c8cfd8;
+        }
+        .download-speed-pill {
+            display: inline-flex;
+            align-items: center;
+            padding: 1px 7px;
+            border-radius: 10px;
+            background: #1c354d;
+            border: 1px solid #38658f;
+            color: #90caf9;
+            font-family: monospace;
+            font-size: 11.5px;
+            font-weight: 600;
+        }
+        .download-job-submeta {
+            margin-top: 3px;
+            font-size: 11.5px;
+            color: #959ea9;
+        }
+        .download-tab-badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 1px 6px;
+            margin-left: 5px;
+            border-radius: 999px;
+            background: #1976d2;
+            color: #fff;
+            font-size: 11px;
+            font-family: monospace;
+            font-weight: 700;
+        }
+        .rec-mini-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+        .rec-mini-header h3 {
+            margin: 0;
+            font-size: 13.5px;
+            color: #eaeaea;
+        }
+        .rec-mini-actions {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .rec-mini-btn {
+            padding: 3px 7px;
+            font-size: 11.5px;
+            background: #333;
+            color: #ddd;
+            border: 1px solid #4d4d4d;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .rec-mini-btn:hover { background: #454545; color: #fff; }
+        .rec-mini-frame {
+            width: 100%;
+            aspect-ratio: 16 / 9;
+            background: #101215;
+            border: 1px solid #3c424d;
+            border-radius: 5px;
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .rec-mini-frame img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+            cursor: zoom-in;
+        }
+        .rec-mini-frame img[hidden] { display: none !important; }
+        .rec-mini-status {
+            padding: 12px;
+            font-size: 12px;
+            color: #9aa2ad;
+            text-align: center;
+            line-height: 1.45;
+        }
+        .rec-mini-badge {
+            position: absolute;
+            left: 6px;
+            right: 6px;
+            bottom: 6px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 3px 8px;
+            border-radius: 4px;
+            background: rgba(12, 14, 18, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #e6edf5;
+            font-size: 11px;
+            pointer-events: none;
+        }
+        .rec-mini-badge[hidden] { display: none !important; }
+        .rec-mini-options {
+            margin-top: 8px;
+            padding-top: 8px;
+            border-top: 1px solid #383838;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            font-size: 12px;
+        }
+        .rec-mini-options[hidden] { display: none !important; }
+        .rec-mini-options select,
+        .rec-mini-options input {
+            width: 100%;
+            padding: 5px 7px;
+            background: #2b2b2b;
+            color: #eee;
+            border: 1px solid #525252;
+            border-radius: 4px;
+            font-size: 12px;
+            color-scheme: dark;
+        }
+        .rec-thumb-lightbox {
+            position: fixed;
+            inset: 0;
+            z-index: 220;
+            background: rgba(0, 0, 0, 0.84);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            gap: 10px;
+        }
+        .rec-thumb-lightbox[hidden] { display: none !important; }
+        .rec-thumb-lightbox img {
+            max-width: min(1040px, 92vw);
+            max-height: 78vh;
+            border-radius: 6px;
+            border: 1px solid #4e5663;
+            box-shadow: 0 12px 40px rgba(0, 0, 0, 0.75);
+            background: #0d0f12;
+        }
+        .rec-thumb-lightbox-caption {
+            color: #e2e8f0;
+            font-size: 13px;
+            background: #1f242c;
+            border: 1px solid #3e4756;
+            padding: 6px 14px;
+            border-radius: 999px;
+        }
         .signed-in-user {
             position: fixed;
             left: 15px;
@@ -543,9 +892,22 @@
 <!-- Niezależny lewy panel boczny z urządzeniami -->
 <aside class="sidebar">
     <div class="panel">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-shrink:0;">
             <h3 style="margin:0; border:none; padding:0;">Urządzenia</h3>
             <button type="button" class="btn-sync-all" onclick="syncAllDvrNames(event)" title="Odśwież nazwy kanałów ze wszystkich rejestratorów" style="padding:2px 8px; font-size:11px; background:#383838; border:1px solid #555; color:#eee; border-radius:4px; cursor:pointer;">⟳ Odśwież nazwy</button>
+        </div>
+        <div class="sidebar-search-wrap">
+            <div class="sidebar-search-box">
+                <span class="sidebar-search-icon" aria-hidden="true">🔍</span>
+                <input id="sidebar-device-search" type="text" autocomplete="off" spellcheck="false"
+                       placeholder="Szukaj nazwy, kanału lub IP…"
+                       aria-label="Filtruj rejestratory i kamery po nazwie lub adresie IP"
+                       oninput="onSidebarDeviceSearchInput(this.value)"
+                       onkeydown="if (event.key === 'Escape') { clearSidebarDeviceSearch(); event.preventDefault(); }">
+                <button id="sidebar-device-search-clear" type="button" class="sidebar-search-clear"
+                        onclick="clearSidebarDeviceSearch()" title="Wyczyść filtr (Esc)" aria-label="Wyczyść filtr" hidden>✕</button>
+            </div>
+            <div id="sidebar-search-meta" class="sidebar-search-meta" hidden></div>
         </div>
         <div id="nvr-list" class="nvr-list">
             <div style="color: #888; font-size: 13px;">Ładowanie...</div>
@@ -662,25 +1024,52 @@
                         </div>
                     </div>
 
+                    <!-- Miniatura orientacyjna wybranej kamery (bez podglądu wideo nagrań) -->
+                    <div id="rec-orientation-panel" class="panel" style="padding: 12px;">
+                        <div class="rec-mini-header">
+                            <h3>📷 Kadr orientacyjny</h3>
+                            <div class="rec-mini-actions">
+                                <button type="button" class="rec-mini-btn" onclick="toggleRecThumbOptions()" title="Zmień źródło miniatury (12:00 / wybrany dzień i godzina / na żywo)">⚙ Źródło</button>
+                                <button type="button" class="rec-mini-btn" onclick="refreshRecOrientationThumb(true)" title="Pobierz świeży kadr (np. po przestawieniu kamery)">⟳ Odśwież</button>
+                            </div>
+                        </div>
+                        <div class="rec-mini-frame">
+                            <img id="rec-mini-thumb-img" alt="Miniatura orientacyjna wybranej kamery" hidden onclick="openRecThumbLightbox()" title="Kliknij, aby powiększyć kadr orientacyjny">
+                            <div id="rec-mini-thumb-status" class="rec-mini-status">Wybierz kamerę z listy powyżej, aby wyświetlić kadr orientacyjny lokalizacji.</div>
+                            <div id="rec-mini-thumb-badge" class="rec-mini-badge" hidden>
+                                <span id="rec-mini-thumb-source"></span>
+                                <span style="opacity:0.75;">🔍</span>
+                            </div>
+                        </div>
+                        <div id="rec-mini-caption" style="margin-top: 6px; font-size: 11.5px; color: #9aa2ad; line-height: 1.4;">
+                            Statyczny kadr do identyfikacji miejsca montażu kamery (podgląd wideo nagrań jest wyłączony).
+                        </div>
+                        <div id="rec-mini-options" class="rec-mini-options" hidden>
+                            <label style="color:#ccc;">Skąd pobierać miniaturę:
+                                <select id="rec-mini-mode" onchange="onRecThumbControlChange('mini')">
+                                    <option value="auto_noon">Domyślnie: godz. 12:00 (jasny kadr / na żywo)</option>
+                                    <option value="custom">Wskazany dzień / godzina</option>
+                                    <option value="live">Aktualny obraz na żywo z kamery</option>
+                                </select>
+                            </label>
+                            <div id="rec-mini-custom-fields" style="display:none; flex-direction:column; gap:6px;">
+                                <label style="color:#ccc;">Godzina kadru:
+                                    <input type="time" id="rec-mini-time" value="12:00" step="60" onchange="onRecThumbControlChange('mini')">
+                                </label>
+                                <label style="color:#ccc;">Dzień (opcjonalnie — puste = ostatni dostępny):
+                                    <div style="display:flex; gap:4px;">
+                                        <input type="date" id="rec-mini-date" onchange="onRecThumbControlChange('mini')">
+                                        <button type="button" class="rec-mini-btn" onclick="clearRecThumbCustomDate()" title="Wyczyść datę (używaj zawsze ostatniego dnia z wybraną godziną)">✕</button>
+                                    </div>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
                 </div>
 
-                <!-- Prawa kolumna: Podgląd wideo + Tabela plików -->
+                <!-- Prawa kolumna: Pełnowymiarowa tabela plików nagrań (bez odtwarzacza podglądu wideo) -->
                 <div style="flex-grow: 1; display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow: hidden;">
-                    
-                    <!-- Podgląd wideo nagrania -->
-                    <div class="panel" style="padding: 10px; display: flex; flex-direction: column; flex-shrink: 0;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                            <span id="player-title" style="font-size: 13px; font-weight: bold; color: #2196F3;">Podgląd nagrania: Wybierz plik z tabeli poniżej</span>
-                            <button id="player-download-btn" data-download-label="current" style="padding: 4px 10px; font-size: 12px; background: #388E3C; display: none;" onclick="downloadCurrentPreview()">
-                                ⬇ Pobierz ten plik (AVI)
-                            </button>
-                        </div>
-                        <div style="width: 100%; height: 260px; background: #000; border-radius: 4px; overflow: hidden; position: relative;">
-                            <video id="rec-preview-video" controls playsinline style="width: 100%; height: 100%; object-fit: contain;"></video>
-                            <div id="rec-preview-status" style="display: none; position: absolute; inset: 0; align-items: center; justify-content: center; padding: 20px; text-align: center; color: #f2b8b5; background: rgba(0, 0, 0, .78);"></div>
-                        </div>
-                        <div style="font-size: 12px; color: #aaa; margin-top: 6px;">Podgląd obejmuje początek pliku (domyślnie do 60 s). Pobieranie obejmuje cały wybrany plik lub zakres; format, jakość i miejsce zapisu wybierzesz w Ustawieniach. Nagrania bez dźwięku.</div>
-                    </div>
 
                     <!-- Tabela nagrań dla wybranego dnia -->
                     <div class="panel" style="flex-grow: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px;">
@@ -697,7 +1086,7 @@
                                         <th style="padding: 8px;">Koniec</th>
                                         <th style="padding: 8px; width: 110px;">Czas trwania</th>
                                         <th style="padding: 8px; width: 95px;">Rozmiar</th>
-                                        <th style="padding: 8px; width: 200px; text-align: center;">Akcje</th>
+                                        <th style="padding: 8px; width: 165px; text-align: center;">Akcje</th>
                                     </tr>
                                 </thead>
                                 <tbody id="rec-table-body">
@@ -809,6 +1198,30 @@
                             <p class="settings-help">Wyższa jakość zajmuje więcej miejsca. Zmiana jakości może wydłużyć przygotowanie pliku. Eksport obecnie zawiera obraz bez dźwięku.</p>
                             <label class="settings-checkbox" for="download-anonymize"><input id="download-anonymize" type="checkbox">Anonimowość — zasłoń wykryte twarze w pobieranym nagraniu</label>
                             <p class="settings-help">Twarze są wykrywane i zakrywane czarną maską na serwerze, przed wysłaniem pliku do przeglądarki. Opcja wymaga ponownego zakodowania nagrania i może wydłużyć eksport.</p>
+                        </fieldset>
+                        <fieldset class="settings-fieldset" style="margin-top:16px;">
+                            <legend>Miniatura orientacyjna kamery (zakładka Nagrania)</legend>
+                            <p class="settings-help">W zakładce Nagrania nie ma podglądu wideo. Zamiast tego wyświetlana jest pojedyncza statyczna klatka JPEG ułatwiająca rozpoznanie lokalizacji kamery (domyślnie z godz. 12:00 przy świetle dziennym lub z obrazu na żywo, gdy brak nagrania).</p>
+                            <div class="settings-fields" style="margin-top:10px;">
+                                <label>Źródło kadru orientacyjnego
+                                    <select id="settings-rec-thumb-mode" onchange="onRecThumbControlChange('settings')">
+                                        <option value="auto_noon">Domyślnie — godz. 12:00 (jasny kadr dzienny / fallback na żywo)</option>
+                                        <option value="custom">Wskazany dzień i/lub godzina z archiwum</option>
+                                        <option value="live">Zawsze aktualny kadr na żywo z kamery</option>
+                                    </select>
+                                </label>
+                                <label id="settings-rec-thumb-time-wrap">Godzina kadru (dla trybu własnego)
+                                    <input type="time" id="settings-rec-thumb-time" value="12:00" step="60" onchange="onRecThumbControlChange('settings')">
+                                </label>
+                            </div>
+                            <div id="settings-rec-thumb-date-wrap" style="margin-top:12px; display:none;">
+                                <label style="display:flex; flex-direction:column; gap:6px; font-size:13px;">Konkretny dzień kadru (opcjonalnie — pozostaw puste, aby używać ostatniego dnia z nagraniem o wskazanej godzinie)
+                                    <div style="display:flex; gap:8px; align-items:center; max-width:360px;">
+                                        <input type="date" id="settings-rec-thumb-date" style="flex:1;" onchange="onRecThumbControlChange('settings')">
+                                        <button type="button" class="btn-compact" onclick="clearRecThumbCustomDate()">Wyczyść datę</button>
+                                    </div>
+                                </label>
+                            </div>
                         </fieldset>
                         <fieldset class="settings-fieldset" style="margin-top:16px;">
                             <legend>Pamięć podręczna nagrań (Cache)</legend>
@@ -955,6 +1368,11 @@
         <button id="download-cancel" type="button">Anuluj</button>
         <button id="download-dismiss" type="button" hidden>Zamknij</button>
     </div>
+</div>
+
+<div id="rec-thumb-lightbox" class="rec-thumb-lightbox" hidden onclick="closeRecThumbLightbox()">
+    <img id="rec-thumb-lightbox-img" alt="Powiększony kadr orientacyjny kamery" onclick="event.stopPropagation()">
+    <div id="rec-thumb-lightbox-caption" class="rec-thumb-lightbox-caption" onclick="event.stopPropagation()"></div>
 </div>
 
 <div id="device-config-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="device-config-title">
@@ -1164,12 +1582,19 @@
     const enabledDvrIds = new Set();     // ID włączonych kontrolerów z lewego panelu
     const enabledCameraIds = new Set();
     let deviceSelectionStorageKey = null;
+    const collapsedCategoryIds = new Set(); // ID zwiniętych kategorii w lewym panelu
+    let collapsedCategoriesStorageKey = null;
+    let sidebarSearchQuery = '';
+    const CATEGORY_HOLD_DURATION_MS = 5000;
+    const CATEGORY_HOLD_VISUAL_DELAY_MS = 180;
+    let categoryHoldSuppressClick = false;
     const activePeerConnections = {};    // cellIndex -> RTCPeerConnection
     const cellStreamQuality = {};        // cellIndex -> 2 (SD) lub 1 (HQ)
     const cellLiveRetryTimers = {};
     const cellLiveRetryCounts = {};
     const cellActiveSelection = {};      // cellIndex -> { key: "dvrId:channel", label: "..." }
     const cellHqFallback = {};           // cellIndex -> HQ failed; currently showing SD
+    const cellStreamSourceInfo = {};     // cellIndex -> { mode: 'direct'|'nvr_relay', cameraIp: '...', reason: '...' }
     const channelConnectionState = new Map(); // "dvrId:channel" -> true/false, NVR status only
 
     // Stan modułu Nagrania
@@ -1261,6 +1686,13 @@
             if (user?.provider && user?.subject) identity = `${user.provider}:${user.subject}`;
         } catch (_) {}
         deviceSelectionStorageKey = `nvr.device-selection.v1.${identity}`;
+        collapsedCategoriesStorageKey = `nvr.collapsed-categories.v1.${identity}`;
+        try {
+            const savedCollapsed = JSON.parse(localStorage.getItem(collapsedCategoriesStorageKey) || 'null');
+            if (Array.isArray(savedCollapsed)) {
+                savedCollapsed.forEach(id => collapsedCategoryIds.add(Number(id)));
+            }
+        } catch (_) {}
         try {
             const saved = JSON.parse(localStorage.getItem(deviceSelectionStorageKey) || 'null');
             if (!saved) return;
@@ -1269,6 +1701,13 @@
         } catch (_) {
             // Selection is optional; an invalid browser value means no selection.
         }
+    }
+
+    function persistCollapsedCategories() {
+        if (!collapsedCategoriesStorageKey) return;
+        try {
+            localStorage.setItem(collapsedCategoriesStorageKey, JSON.stringify([...collapsedCategoryIds]));
+        } catch (_) {}
     }
 
     function persistDeviceSelection() {
@@ -1646,33 +2085,337 @@
         }
     }
 
+    function normalizeSidebarSearchText(value) {
+        return String(value ?? '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/ł/g, 'l')
+            .replace(/Ł/g, 'l')
+            .toLowerCase();
+    }
+
+    function highlightSidebarText(text, rawQuery) {
+        const raw = String(text ?? '');
+        const tokens = normalizeSidebarSearchText(rawQuery).trim().split(/\s+/).filter(Boolean);
+        if (!tokens.length || !raw) return escapeTimeUiHtml(raw);
+        const norm = normalizeSidebarSearchText(raw);
+        if (norm.length !== raw.length) return escapeTimeUiHtml(raw);
+
+        const ranges = [];
+        for (const token of tokens) {
+            let start = 0;
+            while (start < norm.length) {
+                const idx = norm.indexOf(token, start);
+                if (idx === -1) break;
+                ranges.push([idx, idx + token.length]);
+                start = idx + token.length;
+            }
+        }
+        if (!ranges.length) return escapeTimeUiHtml(raw);
+        ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+        const merged = [ranges[0]];
+        for (let i = 1; i < ranges.length; i++) {
+            const prev = merged[merged.length - 1];
+            if (ranges[i][0] <= prev[1]) {
+                prev[1] = Math.max(prev[1], ranges[i][1]);
+            } else {
+                merged.push(ranges[i]);
+            }
+        }
+        let out = '';
+        let cursor = 0;
+        for (const [from, to] of merged) {
+            if (from > cursor) out += escapeTimeUiHtml(raw.slice(cursor, from));
+            out += `<span class="search-highlight">${escapeTimeUiHtml(raw.slice(from, to))}</span>`;
+            cursor = to;
+        }
+        if (cursor < raw.length) out += escapeTimeUiHtml(raw.slice(cursor));
+        return out;
+    }
+
+    function matchDeviceForSidebar(device, rawQuery) {
+        const tokens = normalizeSidebarSearchText(rawQuery).trim().split(/\s+/).filter(Boolean);
+        if (!tokens.length) return { matches: true, matchedChannels: [] };
+
+        const deviceBlob = normalizeSidebarSearchText(
+            `${device.name || ''} ${device.ip || ''}:${device.port || ''} ${device.vendor || ''} ${device.type === 'nvr' ? 'rejestrator nvr' : 'kamera'}`
+        );
+        const matchedChannels = [];
+        let channelsBlob = '';
+        if (device.type === 'nvr') {
+            const dvrEntry = dvrDatabase.find(d => d.id === device.id);
+            if (dvrEntry && Array.isArray(dvrEntry.channels)) {
+                for (const ch of dvrEntry.channels) {
+                    const chText = `kanał ${ch.channel_number} ${ch.name || ''} ${ch.camera_ip || ''}`;
+                    const normCh = normalizeSidebarSearchText(chText);
+                    channelsBlob += ' ' + normCh;
+                    if (tokens.some(tok => normCh.includes(tok))) {
+                        matchedChannels.push(ch);
+                    }
+                }
+            }
+        }
+        const combined = `${deviceBlob} ${channelsBlob}`;
+        const matches = tokens.every(tok => combined.includes(tok));
+        const directDeviceMatch = tokens.every(tok => deviceBlob.includes(tok));
+        return {
+            matches,
+            matchedChannels: matches && !directDeviceMatch ? matchedChannels : matchedChannels.filter(ch => {
+                const normCh = normalizeSidebarSearchText(`${ch.name || ''} ${ch.camera_ip || ''}`);
+                return tokens.every(tok => normCh.includes(tok));
+            }),
+        };
+    }
+
+    function onSidebarDeviceSearchInput(value) {
+        sidebarSearchQuery = String(value ?? '');
+        const clearBtn = document.getElementById('sidebar-device-search-clear');
+        if (clearBtn) clearBtn.hidden = !sidebarSearchQuery.length;
+        renderNvrSidebar();
+    }
+
+    function clearSidebarDeviceSearch() {
+        sidebarSearchQuery = '';
+        const input = document.getElementById('sidebar-device-search');
+        if (input) {
+            input.value = '';
+            input.focus();
+        }
+        const clearBtn = document.getElementById('sidebar-device-search-clear');
+        if (clearBtn) clearBtn.hidden = true;
+        renderNvrSidebar();
+    }
+
+    function setDevicesSelection(devices, checked) {
+        devices.forEach(device => {
+            const set = device.type === 'nvr' ? enabledDvrIds : enabledCameraIds;
+            if (checked) set.add(device.id);
+            else set.delete(device.id);
+        });
+        persistDeviceSelection();
+        renderNvrSidebar();
+        updateChannelSelectors();
+        updateRecCameraSelect();
+    }
+
+    function attachCategorySummaryInteractions(group, summary, category, visibleDevices, hasActiveSearch) {
+        const progressEl = summary.querySelector('.category-hold-progress');
+        const holdHintEl = summary.querySelector('.category-hold-hint');
+        let rafId = null;
+        let holdStart = 0;
+        let isHolding = false;
+        let suppressNextClick = false;
+
+        function cancelHold() {
+            isHolding = false;
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
+            if (progressEl) progressEl.style.width = '0%';
+            if (holdHintEl) {
+                holdHintEl.hidden = true;
+                holdHintEl.textContent = '';
+            }
+        }
+
+        summary.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 || e.target.closest('input, button')) return;
+            if (!visibleDevices.length) return;
+            cancelHold();
+            isHolding = true;
+            holdStart = performance.now();
+            const currentlySelected = visibleDevices.filter(d =>
+                d.type === 'nvr' ? enabledDvrIds.has(d.id) : enabledCameraIds.has(d.id)
+            ).length;
+            const willSelectAll = !(currentlySelected === visibleDevices.length);
+
+            const tick = (now) => {
+                if (!isHolding) return;
+                const elapsed = now - holdStart;
+                if (elapsed >= CATEGORY_HOLD_VISUAL_DELAY_MS) {
+                    const pct = Math.min(100, (elapsed / CATEGORY_HOLD_DURATION_MS) * 100);
+                    if (progressEl) progressEl.style.width = `${pct.toFixed(1)}%`;
+                    if (holdHintEl) {
+                        const remSec = Math.max(0, (CATEGORY_HOLD_DURATION_MS - elapsed) / 1000).toFixed(1);
+                        holdHintEl.hidden = false;
+                        holdHintEl.textContent = `${willSelectAll ? 'Zaznacz' : 'Odznacz'} za ${remSec} s`;
+                    }
+                }
+                if (elapsed >= CATEGORY_HOLD_DURATION_MS) {
+                    cancelHold();
+                    suppressNextClick = true;
+                    categoryHoldSuppressClick = true;
+                    const clearGlobalHoldFlag = () => {
+                        window.removeEventListener('pointerup', clearGlobalHoldFlag, true);
+                        window.removeEventListener('pointercancel', clearGlobalHoldFlag, true);
+                        window.setTimeout(() => { categoryHoldSuppressClick = false; }, 120);
+                    };
+                    window.addEventListener('pointerup', clearGlobalHoldFlag, true);
+                    window.addEventListener('pointercancel', clearGlobalHoldFlag, true);
+                    setDevicesSelection(visibleDevices, willSelectAll);
+                    return;
+                }
+                rafId = requestAnimationFrame(tick);
+            };
+            rafId = requestAnimationFrame(tick);
+        });
+
+        summary.addEventListener('pointerup', cancelHold);
+        summary.addEventListener('pointerleave', cancelHold);
+        summary.addEventListener('pointercancel', cancelHold);
+        summary.addEventListener('contextmenu', (e) => {
+            if (isHolding || suppressNextClick || categoryHoldSuppressClick) e.preventDefault();
+        });
+
+        summary.addEventListener('click', (e) => {
+            if (e.target.closest('input, button')) return;
+            e.preventDefault();
+            cancelHold();
+            if (suppressNextClick || categoryHoldSuppressClick) {
+                suppressNextClick = false;
+                categoryHoldSuppressClick = false;
+                return;
+            }
+            const nextOpen = !group.open;
+            group.open = nextOpen;
+            if (!hasActiveSearch) {
+                if (nextOpen) collapsedCategoryIds.delete(category.id);
+                else collapsedCategoryIds.add(category.id);
+                persistCollapsedCategories();
+            }
+        });
+    }
+
     function renderNvrSidebar() {
         const listEl = document.getElementById('nvr-list');
+        const metaEl = document.getElementById('sidebar-search-meta');
+        if (!listEl) return;
         if (!deviceDatabase.length) {
+            if (metaEl) metaEl.hidden = true;
             listEl.innerHTML = '<div style="color: #888; font-size: 13px;">Brak zapisanych urządzeń. Dodaj je w zakładce „Urządzenia”.</div>';
             return;
         }
 
+        const prevScrollTop = listEl.scrollTop;
+        const trimmedQuery = sidebarSearchQuery.trim();
+        const hasActiveSearch = trimmedQuery.length > 0;
+        const uniqueMatchedKeys = new Set();
+        let renderedCategories = 0;
+
         listEl.innerHTML = '';
         deviceCategories.filter(category => !category.hidden).forEach(category => {
-            const groupDevices = category.system ? deviceDatabase : deviceDatabase.filter(device => category.device_keys.includes(`${device.type}:${device.id}`));
-            const selectedCount = groupDevices.filter(device => device.type === 'nvr' ? enabledDvrIds.has(device.id) : enabledCameraIds.has(device.id)).length;
+            const allGroupDevices = category.system
+                ? deviceDatabase
+                : deviceDatabase.filter(device => category.device_keys.includes(`${device.type}:${device.id}`));
+
+            const evaluated = allGroupDevices.map(device => ({
+                device,
+                ...matchDeviceForSidebar(device, trimmedQuery),
+            }));
+            const visibleEntries = hasActiveSearch ? evaluated.filter(entry => entry.matches) : evaluated;
+            if (hasActiveSearch && !visibleEntries.length) return;
+
+            const visibleDevices = visibleEntries.map(entry => entry.device);
+            visibleDevices.forEach(d => uniqueMatchedKeys.add(`${d.type}:${d.id}`));
+
+            const selectedCount = visibleDevices.filter(device =>
+                device.type === 'nvr' ? enabledDvrIds.has(device.id) : enabledCameraIds.has(device.id)
+            ).length;
+
             const group = document.createElement('details');
-            group.className = 'device-category'; group.open = true;
-            group.innerHTML = `<summary>${category.name}<span class="device-category-actions"><input type="checkbox" ${groupDevices.length && selectedCount === groupDevices.length ? 'checked' : ''} title="Wybierz tylko urządzenia z tej kategorii" aria-label="Wybierz tylko urządzenia z kategorii" onclick="event.stopPropagation()" onchange="event.stopPropagation(); toggleCategorySelection(${category.id}, this.checked)"> ${selectedCount}/${groupDevices.length}</span></summary><div class="nvr-list"></div>`;
+            group.className = 'device-category';
+            group.open = hasActiveSearch ? true : !collapsedCategoryIds.has(category.id);
+
+            const allChecked = visibleDevices.length > 0 && selectedCount === visibleDevices.length;
+            const countLabel = hasActiveSearch && visibleDevices.length !== allGroupDevices.length
+                ? `${selectedCount}/${visibleDevices.length}`
+                : `${selectedCount}/${allGroupDevices.length}`;
+
+            group.innerHTML = `
+                <summary title="Kliknij, aby rozwinąć/zwinąć · Przytrzymaj 5 s na nazwie kategorii, aby zaznaczyć lub odznaczyć wszystkie w tej kategorii">
+                    <span class="category-hold-progress" aria-hidden="true"></span>
+                    <div class="device-category-row">
+                        <div class="device-category-title-wrap">
+                            <span class="category-chevron" aria-hidden="true">▸</span>
+                            <span class="device-category-name">${escapeTimeUiHtml(category.name)}</span>
+                            <span class="category-hold-hint" hidden></span>
+                        </div>
+                        <span class="device-category-actions">
+                            <input type="checkbox" ${allChecked ? 'checked' : ''} ${!visibleDevices.length ? 'disabled' : ''}
+                                   title="Zaznacz lub odznacz wszystkie urządzenia w kategorii „${escapeTimeUiHtml(category.name)}”"
+                                   aria-label="Zaznacz wszystkie w kategorii ${escapeTimeUiHtml(category.name)}">
+                            <span>${countLabel}</span>
+                        </span>
+                    </div>
+                </summary>
+                <div class="nvr-list"></div>
+            `;
+
+            const summaryEl = group.querySelector('summary');
+            const catCheckbox = summaryEl.querySelector('input[type="checkbox"]');
+            if (catCheckbox) {
+                catCheckbox.indeterminate = selectedCount > 0 && selectedCount < visibleDevices.length;
+                catCheckbox.addEventListener('click', (e) => e.stopPropagation());
+                catCheckbox.addEventListener('change', (e) => {
+                    e.stopPropagation();
+                    setDevicesSelection(visibleDevices, catCheckbox.checked);
+                });
+            }
+            attachCategorySummaryInteractions(group, summaryEl, category, visibleDevices, hasActiveSearch);
+
             const groupList = group.querySelector('.nvr-list');
-            groupDevices.forEach(device => {
+            visibleEntries.forEach(({ device, matchedChannels }) => {
                 const isChecked = device.type === 'nvr' ? enabledDvrIds.has(device.id) : enabledCameraIds.has(device.id);
                 const chCount = device.channels_count || 1;
                 const item = document.createElement('div');
                 item.className = `nvr-item ${isChecked ? 'active' : ''}`;
                 item.onclick = (e) => { if (!e.target.closest('input, button')) toggleDeviceSelection(device.type, device.id); };
                 const deviceLabel = `${device.type === 'nvr' ? 'Rejestrator' : 'Kamera'}${device.vendor ? ` (${device.vendor})` : ''}`;
-                item.innerHTML = `<input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleDeviceSelection('${device.type}', ${device.id})"><div class="nvr-info"><span class="nvr-title">${device.name}</span><span class="nvr-meta">${device.ip}:${device.port} · ${chCount} ${device.type === 'nvr' ? 'kan.' : 'kamera'}</span><span class="device-type">${deviceLabel}</span></div><button class="device-menu" title="Konfiguracja ${device.name}" aria-label="Konfiguracja ${device.name}" onclick="openDeviceConfig('${device.type}', ${device.id})">⋯</button>`;
+                const titleHtml = hasActiveSearch ? highlightSidebarText(device.name, trimmedQuery) : escapeTimeUiHtml(device.name);
+                const ipPortText = `${device.ip}:${device.port}`;
+                const ipPortHtml = hasActiveSearch ? highlightSidebarText(ipPortText, trimmedQuery) : escapeTimeUiHtml(ipPortText);
+
+                let channelHintHtml = '';
+                if (hasActiveSearch && matchedChannels.length) {
+                    const preview = matchedChannels.slice(0, 3).map(ch => {
+                        const rawCh = `Kan. ${ch.channel_number}: ${ch.name || ''}${ch.camera_ip ? ` (${ch.camera_ip})` : ''}`;
+                        return highlightSidebarText(rawCh, trimmedQuery);
+                    }).join('<br>↳ ');
+                    const more = matchedChannels.length > 3 ? ` <span style="color:#888;">(+${matchedChannels.length - 3})</span>` : '';
+                    channelHintHtml = `<div class="nvr-channel-matches">↳ ${preview}${more}</div>`;
+                }
+
+                item.innerHTML = `
+                    <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleDeviceSelection('${device.type}', ${device.id})">
+                    <div class="nvr-info">
+                        <span class="nvr-title" title="${escapeTimeUiHtml(device.name)}">${titleHtml}</span>
+                        <span class="nvr-meta">${ipPortHtml} · ${chCount} ${device.type === 'nvr' ? 'kan.' : 'kamera'}</span>
+                        <span class="device-type">${escapeTimeUiHtml(deviceLabel)}</span>
+                        ${channelHintHtml}
+                    </div>
+                    <button class="device-menu" title="Konfiguracja ${escapeTimeUiHtml(device.name)}" aria-label="Konfiguracja ${escapeTimeUiHtml(device.name)}" onclick="openDeviceConfig('${device.type}', ${device.id})">⋯</button>
+                `;
                 groupList.appendChild(item);
             });
             listEl.appendChild(group);
+            renderedCategories += 1;
         });
+
+        if (hasActiveSearch) {
+            if (metaEl) {
+                metaEl.hidden = false;
+                metaEl.textContent = `Znaleziono: ${uniqueMatchedKeys.size} z ${deviceDatabase.length} urządzeń`;
+            }
+            if (!renderedCategories) {
+                listEl.innerHTML = `<div style="color: #999; font-size: 12.5px; padding: 12px 6px; text-align: center;">Brak urządzeń pasujących do frazy „${escapeTimeUiHtml(trimmedQuery)}”.</div>`;
+            }
+        } else if (metaEl) {
+            metaEl.hidden = true;
+            metaEl.textContent = '';
+        }
+
+        listEl.scrollTop = prevScrollTop;
     }
 
     function toggleNvrSelection(dvrId) {
@@ -2348,6 +3091,7 @@
                 await refreshDvrList(false);
                 updateChannelSelectors();
                 updateRecCameraSelect();
+                if (recordingsTabIsVisible()) void refreshRecOrientationThumb(true);
             } else {
                 alert(data.detail || 'Nie udało się odświeżyć nazw kanałów z rejestratorów.');
             }
@@ -2362,16 +3106,20 @@
     }
     async function checkCacheSize() {
         try {
-            const res = await fetch('/api/cache/info');
+            const res = await fetch('/api/cache/info', { cache: 'no-store' });
             if (!res.ok) return;
             const data = await res.json();
-            const sizeStr = data.cache_size_gb > 0.05 ? `${data.cache_size_gb} GB` : `${data.cache_size_mb} MB`;
+            const sizeGb = Number(data.total_gb ?? data.cache_size_gb ?? 0);
+            const sizeMb = Number(data.total_mb ?? data.cache_size_mb ?? 0);
+            const filesCount = Number(data.file_count ?? data.items_count ?? 0);
+            const sizeStr = sizeGb > 0.05 ? `${sizeGb.toFixed(2)} GB` : `${sizeMb.toFixed(1)} MB`;
             const el1 = document.getElementById('cache-size-display');
-            if (el1) el1.textContent = `Rozmiar pamięci: ${sizeStr} (${data.items_count} plików/katalogów)`;
+            if (el1) el1.textContent = `Rozmiar pamięci: ${sizeStr} (${filesCount} plików)`;
             const el2 = document.getElementById('downloads-cache-indicator');
             if (el2) el2.textContent = `Pamięć podręczna: ${sizeStr}`;
         } catch (_) {}
     }
+    window.checkCacheSize = checkCacheSize;
     async function cleanCacheAction(event) {
         const btn = event?.currentTarget || document.getElementById('cache-clean-btn');
         const status = document.getElementById('cache-clean-status');
@@ -2412,9 +3160,7 @@
     function toggleCategorySelection(categoryId, checked) {
         const category = deviceCategories.find(item => item.id === categoryId);
         const groupDevices = category?.system ? deviceDatabase : deviceDatabase.filter(device => category?.device_keys.includes(`${device.type}:${device.id}`));
-        groupDevices.forEach(device => (device.type === 'nvr' ? enabledDvrIds : enabledCameraIds)[checked ? 'add' : 'delete'](device.id));
-        persistDeviceSelection();
-        renderNvrSidebar(); updateChannelSelectors(); updateRecCameraSelect();
+        setDevicesSelection(groupDevices, checked);
     }
 
     async function addDVR() {
@@ -2743,6 +3489,7 @@
         if (!confirm('Usunąć tę kategorię? Urządzenia pozostaną zapisane.')) return;
         const response = await fetch(`/api/device-categories/${id}`, {method:'DELETE'});
         if (!response.ok) { const e = await response.json(); return alert(e.detail); }
+        if (collapsedCategoryIds.delete(Number(id))) persistCollapsedCategories();
         await refreshDvrList(false);
     }
 
@@ -2764,7 +3511,8 @@
                 const val = `nvr:${dvr.id}:${ch.channel_number}`;
                 const state = channelConnectionState.get(`${dvr.id}:${ch.channel_number}`);
                 const status = state === false ? ' [offline — stan NVR]' : '';
-                const label = `[${dvr.name}] Kanał ${ch.channel_number}: ${ch.name}${status}`;
+                const ipSuffix = ch.camera_ip ? ` · ${ch.camera_ip}` : '';
+                const label = `[${dvr.name}] Kanał ${ch.channel_number}: ${ch.name}${ipSuffix}${status}`;
                 const isSelected = currentSel && currentSel.key === val;
                 if (isSelected) currentIncluded = true;
                 html += `<option value="${val}" ${isSelected ? 'selected' : ''}>${label}</option>`;
@@ -2800,13 +3548,75 @@
         }
     }
 
-    function closeCellConnection(cellIndex) {
+    function closePeerConnection(cellIndex) {
         clearTimeout(cellLiveRetryTimers[cellIndex]);
         delete cellLiveRetryTimers[cellIndex];
         if (activePeerConnections[cellIndex]) {
             try { activePeerConnections[cellIndex].close(); } catch (e) {}
             delete activePeerConnections[cellIndex];
         }
+    }
+
+    function closeCellConnection(cellIndex) {
+        closePeerConnection(cellIndex);
+        const video = document.getElementById(`video-${cellIndex}`);
+        if (video) {
+            video.onplaying = null;
+            video.onerror = null;
+            video.onended = null;
+            try { video.pause(); } catch (_) {}
+            video.srcObject = null;
+            if (video.hasAttribute('src')) {
+                video.removeAttribute('src');
+                try { video.load(); } catch (_) {}
+            }
+        }
+    }
+
+    function renderLivePlayingStatus(cellIndex, stream) {
+        const statusEl = document.getElementById(`status-${cellIndex}`);
+        if (!statusEl) return;
+        const srcInfo = cellStreamSourceInfo[cellIndex];
+        const baseQuality = cellHqFallback[cellIndex]
+            ? 'Live SD (HQ niedostępne)'
+            : (stream === 1 ? 'Live HQ' : 'Live');
+        if (srcInfo && srcInfo.mode === 'direct') {
+            const ipBadge = srcInfo.cameraIp ? ` · IP ${srcInfo.cameraIp}` : ' · bezpośrednio';
+            statusEl.textContent = `${cellHqFallback[cellIndex] ? '🟡' : '🟢'} ${baseQuality}${ipBadge}`;
+            statusEl.title = srcInfo.cameraIp
+                ? `Połączenie bezpośrednie z kamerą (${srcInfo.cameraIp}) — strumień omija rejestrator`
+                : 'Połączenie bezpośrednie z kamerą — strumień omija rejestrator';
+        } else if (srcInfo && srcInfo.mode === 'nvr_relay') {
+            statusEl.textContent = `🟠 ${baseQuality} · przez NVR`;
+            statusEl.title = srcInfo.reason
+                ? `Strumień przez rejestrator (${srcInfo.reason})`
+                : 'Strumień przez rejestrator (brak bezpośredniego połączenia z kamerą)';
+        } else {
+            statusEl.textContent = cellHqFallback[cellIndex]
+                ? '🟡 Live SD (HQ niedostępne)'
+                : (stream === 1 ? '🟢 Live HQ' : '🟢 Live');
+            statusEl.title = '';
+        }
+    }
+
+    async function fetchLiveStreamSourceInfo(cellIndex, type, dvrId, channel, stream, expectedVideo) {
+        try {
+            const q = type === 'camera'
+                ? `camera_id=${encodeURIComponent(dvrId)}&stream=${encodeURIComponent(stream)}`
+                : `dvr_id=${encodeURIComponent(dvrId)}&channel=${encodeURIComponent(channel)}&stream=${encodeURIComponent(stream)}`;
+            const res = await fetch(`/api/live/stream-info?${q}`, { cache: 'no-store' });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (document.getElementById(`video-${cellIndex}`) !== expectedVideo) return;
+            cellStreamSourceInfo[cellIndex] = {
+                mode: data.source_mode || '',
+                cameraIp: data.camera_ip || '',
+                reason: data.source_reason || '',
+            };
+            if (!expectedVideo.paused && expectedVideo.readyState >= 2) {
+                renderLivePlayingStatus(cellIndex, stream);
+            }
+        } catch (_) {}
     }
 
     function setGrid(colsOrCount, rows) {
@@ -2918,12 +3728,13 @@
 
     async function loadChannelToCell(cellIndex, compositeVal) {
         closeCellConnection(cellIndex);
+        delete cellStreamSourceInfo[cellIndex];
         const container = document.getElementById(`video-container-${cellIndex}`);
         const statusEl = document.getElementById(`status-${cellIndex}`);
 
         if (!compositeVal || !compositeVal.includes(':')) {
             if (container) container.innerHTML = '';
-            if (statusEl) statusEl.textContent = '';
+            if (statusEl) { statusEl.textContent = ''; statusEl.title = ''; }
             return;
         }
 
@@ -2935,12 +3746,15 @@
 
         if (!dvrId || !channel) {
             container.innerHTML = '';
-            if (statusEl) statusEl.textContent = '';
+            if (statusEl) { statusEl.textContent = ''; statusEl.title = ''; }
             return;
         }
 
         container.innerHTML = `<video id="video-${cellIndex}" autoplay muted playsinline controls></video>`;
-        if (statusEl) statusEl.textContent = stream === 1 ? 'Łączenie HQ...' : 'Łączenie...';
+        if (statusEl) {
+            statusEl.textContent = stream === 1 ? 'Łączenie HQ...' : 'Łączenie...';
+            statusEl.title = '';
+        }
         await startWebRTC(cellIndex, type, dvrId, channel, stream);
     }
 
@@ -3004,17 +3818,19 @@
         const video = document.getElementById(`video-${cellIndex}`);
         if (!video || video !== expectedVideo || video.dataset.fallback === 'true') return;
         video.dataset.fallback = 'true';
-        closeCellConnection(cellIndex);
+        closePeerConnection(cellIndex);
         const statusEl = document.getElementById(`status-${cellIndex}`);
         if (statusEl) statusEl.textContent = stream === 1 ? 'Łączenie HQ...' : 'Łączenie...';
         video.srcObject = null;
         video.src = type === 'camera' ? `/api/cameras/${dvrId}/stream.mp4?stream=${stream}` : `/api/stream.mp4?dvr_id=${dvrId}&channel=${channel}&stream=${stream}`;
         video.play().catch(() => {});
+        if (!cellStreamSourceInfo[cellIndex]) {
+            void fetchLiveStreamSourceInfo(cellIndex, type, dvrId, channel, stream, video);
+        }
     }
 
     async function startWebRTC(cellIndex, type, dvrId, channel, stream = 2) {
         const video = document.getElementById(`video-${cellIndex}`);
-        const statusEl = document.getElementById(`status-${cellIndex}`);
         const pc = new RTCPeerConnection();
         activePeerConnections[cellIndex] = pc;
         let receivedFrames = false;
@@ -3037,11 +3853,7 @@
             cellLiveRetryCounts[cellIndex] = 0;
             clearTimeout(fallbackTimer);
             clearTimeout(disconnectTimer);
-            if (statusEl) {
-                statusEl.textContent = cellHqFallback[cellIndex]
-                    ? '🟡 Live SD (HQ niedostępne)'
-                    : stream === 1 ? '🟢 Live HQ' : '🟢 Live';
-            }
+            renderLivePlayingStatus(cellIndex, stream);
         };
         video.onerror = () => {
             if (!isCurrent()) return;
@@ -3080,7 +3892,17 @@
             if (!isCurrent() || usingFallback) return;
             if (!res.ok) { useFallback(); return; }
             const answer = await res.json();
-            if (isCurrent() && !usingFallback) await pc.setRemoteDescription(new RTCSessionDescription(answer));
+            if (isCurrent()) {
+                cellStreamSourceInfo[cellIndex] = {
+                    mode: answer.source_mode || '',
+                    cameraIp: answer.camera_ip || '',
+                    reason: answer.source_reason || '',
+                };
+            }
+            if (isCurrent() && !usingFallback) {
+                await pc.setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: answer.sdp }));
+                if (receivedFrames) renderLivePlayingStatus(cellIndex, stream);
+            }
         } catch (_) { useFallback(); }
     }
 
@@ -3136,6 +3958,7 @@
             calHighlightedDays.clear();
             renderCalendar();
             renderRecordingsTable([]);
+            resetRecOrientationThumb('Wybierz kamerę z listy powyżej, aby wyświetlić kadr orientacyjny lokalizacji.');
             if (infoEl) infoEl.textContent = 'Wybierz kamerę, aby załadować kalendarz nagrań.';
             return;
         }
@@ -3146,7 +3969,7 @@
 
         if (infoEl) infoEl.textContent = 'Sprawdzanie nagrań na dysku...';
         await loadCalendarDays(dvrId, channel, calCurrentYear, calCurrentMonth);
-        
+        void refreshRecOrientationThumb(false);
         await loadRecordingsForSelectedDate();
     }
 
@@ -3311,89 +4134,231 @@
                 <td style="padding: 8px; color: #90CAF9; font-weight: 500;">${f.duration_formatted}</td>
                 <td style="padding: 8px; color: #aaa;">${f.size_mb} MB</td>
                 <td style="padding: 8px; text-align: center;">
-                    <div style="display: flex; gap: 6px; justify-content: center;">
-                        <button class="btn-action btn-play" onclick='playRecordingPreview(${JSON.stringify(f)})'>▶ Odtwórz</button>
-                        <button class="btn-action btn-dl" data-download-label="file" onclick='downloadRecordingFile(${JSON.stringify(f)})'>⬇ Pobierz (${downloadFormatLabel()})</button>
-                    </div>
+                    <button class="btn-action btn-dl" data-download-label="file" onclick='downloadRecordingFile(${JSON.stringify(f)})'>⬇ Pobierz (${downloadFormatLabel()})</button>
                 </td>
             `;
             bodyEl.appendChild(tr);
         });
     }
 
-    let recPreviewAbort = null;
-    let recPreviewObjectUrl = null;
+    const REC_THUMB_STORAGE_KEY = 'nvr.rec_thumb.v1';
+    let recThumbAbort = null;
+    let recThumbObjectUrl = null;
+    let recThumbLastCaption = '';
 
-    async function playRecordingPreview(fileItem) {
-        if (recPreviewAbort) recPreviewAbort.abort();
-        const controller = new AbortController();
-        recPreviewAbort = controller;
-        currentSelectedFile = fileItem;
-        const video = document.getElementById('rec-preview-video');
-        const statusEl = document.getElementById('rec-preview-status');
-        const titleEl = document.getElementById('player-title');
-        const dlBtn = document.getElementById('player-download-btn');
+    function loadRecThumbSettings() {
+        try {
+            const raw = JSON.parse(localStorage.getItem(REC_THUMB_STORAGE_KEY) || '{}');
+            const mode = ['auto_noon', 'custom', 'live'].includes(raw?.mode) ? raw.mode : 'auto_noon';
+            const time = /^\d{2}:\d{2}(:\d{2})?$/.test(raw?.time || '') ? raw.time.slice(0, 5) : '12:00';
+            const date = /^\d{4}-\d{2}-\d{2}$/.test(raw?.date || '') ? raw.date : '';
+            return { mode, time, date };
+        } catch (_) {
+            return { mode: 'auto_noon', time: '12:00', date: '' };
+        }
+    }
+
+    function syncRecThumbSettingsControls() {
+        const cfg = loadRecThumbSettings();
+        const miniMode = document.getElementById('rec-mini-mode');
+        const miniTime = document.getElementById('rec-mini-time');
+        const miniDate = document.getElementById('rec-mini-date');
+        const miniCustom = document.getElementById('rec-mini-custom-fields');
+        if (miniMode) miniMode.value = cfg.mode;
+        if (miniTime) miniTime.value = cfg.time;
+        if (miniDate) miniDate.value = cfg.date;
+        if (miniCustom) miniCustom.style.display = cfg.mode === 'custom' ? 'flex' : 'none';
+
+        const setMode = document.getElementById('settings-rec-thumb-mode');
+        const setTime = document.getElementById('settings-rec-thumb-time');
+        const setDate = document.getElementById('settings-rec-thumb-date');
+        const setTimeWrap = document.getElementById('settings-rec-thumb-time-wrap');
+        const setDateWrap = document.getElementById('settings-rec-thumb-date-wrap');
+        if (setMode) setMode.value = cfg.mode;
+        if (setTime) {
+            setTime.value = cfg.time;
+            setTime.disabled = cfg.mode !== 'custom';
+        }
+        if (setDate) setDate.value = cfg.date;
+        if (setTimeWrap) setTimeWrap.style.opacity = cfg.mode === 'custom' ? '1' : '0.5';
+        if (setDateWrap) setDateWrap.style.display = cfg.mode === 'custom' ? 'block' : 'none';
+    }
+
+    function onRecThumbControlChange(origin) {
+        const isSettings = origin === 'settings';
+        const modeEl = document.getElementById(isSettings ? 'settings-rec-thumb-mode' : 'rec-mini-mode');
+        const timeEl = document.getElementById(isSettings ? 'settings-rec-thumb-time' : 'rec-mini-time');
+        const dateEl = document.getElementById(isSettings ? 'settings-rec-thumb-date' : 'rec-mini-date');
+        const next = {
+            mode: ['auto_noon', 'custom', 'live'].includes(modeEl?.value) ? modeEl.value : 'auto_noon',
+            time: /^\d{2}:\d{2}/.test(timeEl?.value || '') ? timeEl.value.slice(0, 5) : '12:00',
+            date: /^\d{4}-\d{2}-\d{2}$/.test(dateEl?.value || '') ? dateEl.value : '',
+        };
+        try {
+            localStorage.setItem(REC_THUMB_STORAGE_KEY, JSON.stringify(next));
+        } catch (_) {}
+        syncRecThumbSettingsControls();
+        if (recordingsTabIsVisible()) void refreshRecOrientationThumb(false);
+    }
+
+    function clearRecThumbCustomDate() {
+        const cfg = loadRecThumbSettings();
+        cfg.date = '';
+        try {
+            localStorage.setItem(REC_THUMB_STORAGE_KEY, JSON.stringify(cfg));
+        } catch (_) {}
+        syncRecThumbSettingsControls();
+        if (recordingsTabIsVisible()) void refreshRecOrientationThumb(false);
+    }
+
+    function toggleRecThumbOptions() {
+        const panel = document.getElementById('rec-mini-options');
+        if (!panel) return;
+        syncRecThumbSettingsControls();
+        panel.hidden = !panel.hidden;
+    }
+
+    function resetRecOrientationThumb(message) {
+        if (recThumbAbort) {
+            recThumbAbort.abort();
+            recThumbAbort = null;
+        }
+        const img = document.getElementById('rec-mini-thumb-img');
+        const status = document.getElementById('rec-mini-thumb-status');
+        const badge = document.getElementById('rec-mini-thumb-badge');
+        if (img) {
+            img.hidden = true;
+            img.removeAttribute('src');
+        }
+        if (recThumbObjectUrl) {
+            URL.revokeObjectURL(recThumbObjectUrl);
+            recThumbObjectUrl = null;
+        }
+        if (badge) badge.hidden = true;
+        if (status) {
+            status.hidden = false;
+            status.textContent = message || 'Ładowanie kadru…';
+        }
+    }
+
+    function pickHintDateForThumb() {
+        if (calHighlightedDays.has(calSelectedDay)) {
+            return getFormattedSelectedDate();
+        }
+        if (calHighlightedDays.size > 0) {
+            const latestDay = Math.max(...Array.from(calHighlightedDays));
+            const m = calCurrentMonth < 10 ? `0${calCurrentMonth}` : `${calCurrentMonth}`;
+            const d = latestDay < 10 ? `0${latestDay}` : `${latestDay}`;
+            return `${calCurrentYear}-${m}-${d}`;
+        }
+        return getFormattedSelectedDate();
+    }
+
+    async function refreshRecOrientationThumb(force = false) {
         const sel = document.getElementById('rec-camera-select');
-
-        if (!video || !sel || !sel.value) return;
+        if (!sel || !sel.value) {
+            resetRecOrientationThumb('Wybierz kamerę z listy powyżej, aby wyświetlić kadr orientacyjny lokalizacji.');
+            return;
+        }
         const [dvrIdStr, chStr] = sel.value.split(':');
-        const dateStr = getFormattedSelectedDate();
         const camLabel = sel.options[sel.selectedIndex]?.textContent || 'Kamera';
+        const cfg = loadRecThumbSettings();
 
-        if (titleEl) {
-            titleEl.textContent = `Podgląd: ${camLabel} • ${fileItem.start_time} – ${fileItem.end_time} (${fileItem.duration_formatted})`;
-        }
-        if (dlBtn) dlBtn.style.display = 'inline-block';
+        resetRecOrientationThumb(
+            cfg.mode === 'live'
+                ? 'Pobieranie aktualnego kadru z kamery…'
+                : `Pobieranie kadru orientacyjnego (${cfg.mode === 'custom' ? cfg.time : '12:00'})…`
+        );
 
-        // Nowa próba podglądu nie może użyć starego pliku z pamięci przeglądarki.
-        const url = `/api/recordings/preview?dvr_id=${dvrIdStr}&channel=${chStr}&date=${dateStr}&filename=${encodeURIComponent(fileItem.filename)}&start_time=${encodeURIComponent(fileItem.time_only_start)}&end_time=${encodeURIComponent(fileItem.time_only_end)}&_=${Date.now()}`;
-        if (statusEl) {
-            statusEl.textContent = 'Pobieranie nagrania z rejestratora…';
-            statusEl.style.display = 'flex';
-            statusEl.style.color = '#ddd';
-        }
-        video.removeAttribute('src');
-        video.load();
-        if (recPreviewObjectUrl) {
-            URL.revokeObjectURL(recPreviewObjectUrl);
-            recPreviewObjectUrl = null;
-        }
+        const controller = new AbortController();
+        recThumbAbort = controller;
+
+        const params = new URLSearchParams({
+            dvr_id: dvrIdStr,
+            channel: chStr,
+            mode: cfg.mode,
+            time: cfg.mode === 'custom' ? cfg.time : '12:00',
+            hint_date: pickHintDateForThumb(),
+        });
+        if (cfg.mode === 'custom' && cfg.date) params.set('date', cfg.date);
+        if (force) params.set('force', 'true');
+        params.set('_', String(Date.now()));
 
         try {
-            const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+            const response = await fetch(`/api/recordings/orientation-thumbnail?${params.toString()}`, {
+                cache: 'no-store',
+                signal: controller.signal,
+            });
             if (!response.ok) {
-                let detail = `Serwer zwrócił błąd ${response.status}.`;
+                let detail = 'Brak dostępnego kadru orientacyjnego dla tej kamery.';
                 try {
                     const body = await response.json();
-                    if (body && body.detail) detail = body.detail;
+                    if (body?.detail) detail = body.detail;
                 } catch (_) {}
                 throw new Error(detail);
             }
             const blob = await response.blob();
-            if (!blob.size) throw new Error('Rejestrator nie zwrócił danych nagrania.');
+            if (!blob.size) throw new Error('Kamera nie zwróciła obrazu JPEG.');
             if (controller.signal.aborted) return;
-            recPreviewObjectUrl = URL.createObjectURL(blob);
-            video.src = recPreviewObjectUrl;
-            const seconds = response.headers.get('X-Preview-Seconds');
-            if (titleEl && seconds) titleEl.textContent += ` • podgląd ${seconds} s, bez dźwięku`;
-            try { await video.play(); } catch (error) {
-                if (error.name !== 'NotAllowedError' && error.name !== 'AbortError') throw error;
+
+            const srcKind = response.headers.get('X-Thumb-Source') || 'archive';
+            const capturedAt = response.headers.get('X-Thumb-Timestamp') || '';
+            const isFallback = response.headers.get('X-Thumb-Fallback') === '1';
+
+            let labelText = '';
+            if (srcKind === 'live') {
+                const shortTime = capturedAt.split(' ')[1]?.slice(0, 5) || '';
+                labelText = isFallback
+                    ? `● Na żywo (brak wskazanego dnia)${shortTime ? ' • ' + shortTime : ''}`
+                    : `● Na żywo${shortTime ? ' • ' + shortTime : ''}`;
+            } else {
+                const shortStamp = capturedAt ? capturedAt.slice(0, 16) : '12:00';
+                labelText = `☀ Kadr z archiwum • ${shortStamp}`;
             }
-            if (statusEl) statusEl.style.display = 'none';
+
+            recThumbObjectUrl = URL.createObjectURL(blob);
+            recThumbLastCaption = `${camLabel} — ${labelText}`;
+            const img = document.getElementById('rec-mini-thumb-img');
+            const status = document.getElementById('rec-mini-thumb-status');
+            const badge = document.getElementById('rec-mini-thumb-badge');
+            const sourceEl = document.getElementById('rec-mini-thumb-source');
+            if (img) {
+                img.src = recThumbObjectUrl;
+                img.hidden = false;
+            }
+            if (status) status.hidden = true;
+            if (sourceEl) sourceEl.textContent = labelText;
+            if (badge) badge.hidden = false;
         } catch (error) {
             if (controller.signal.aborted) return;
-            if (statusEl) {
-                statusEl.textContent = error.message || 'Nie udało się odtworzyć nagrania.';
-                statusEl.style.display = 'flex';
-                statusEl.style.color = '#f2b8b5';
+            const status = document.getElementById('rec-mini-thumb-status');
+            if (status) {
+                status.hidden = false;
+                status.textContent = error.message || 'Nie udało się pobrać miniatury kamery.';
             }
         }
     }
 
-    function downloadCurrentPreview() {
-        if (!currentSelectedFile) return alert('Najpierw wybierz nagranie z tabeli!');
-        downloadRecordingFile(currentSelectedFile);
+    function openRecThumbLightbox() {
+        if (!recThumbObjectUrl) return;
+        const box = document.getElementById('rec-thumb-lightbox');
+        const img = document.getElementById('rec-thumb-lightbox-img');
+        const cap = document.getElementById('rec-thumb-lightbox-caption');
+        if (!box || !img) return;
+        img.src = recThumbObjectUrl;
+        if (cap) cap.textContent = recThumbLastCaption;
+        box.hidden = false;
     }
+
+    function closeRecThumbLightbox() {
+        const box = document.getElementById('rec-thumb-lightbox');
+        if (box) box.hidden = true;
+    }
+
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') closeRecThumbLightbox();
+    });
+    syncRecThumbSettingsControls();
 
     function downloadRecordingFile(fileItem) {
         const sel = document.getElementById('rec-camera-select');
@@ -3418,7 +4383,7 @@
     }
 
 </script>
-<script type="module" src="/static/downloads.mjs?v=4"></script>
+<script type="module" src="/static/downloads.mjs?v=6"></script>
 <script>
     async function showSignedInUser() {
         const panel = document.getElementById('signed-in-user');

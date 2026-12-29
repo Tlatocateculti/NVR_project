@@ -11,6 +11,9 @@ import main
 class LiveTests(unittest.TestCase):
     def setUp(self):
         main.LIVE_STREAM_SIGNATURES.clear()
+        main.DIRECT_CAMERA_PROBE_CACHE.clear()
+        main.STREAM_CONNECTION_INFO.clear()
+        main.NVR_CHANNEL_CONFIGS_CACHE.clear()
         self.relay = patch.object(main.local_relay, "ensure")
         self.relay.start()
         self.addCleanup(self.relay.stop)
@@ -205,7 +208,8 @@ class LiveTests(unittest.TestCase):
         def fake_urlopen(request, **kwargs):
             if isinstance(request, str):
                 return BytesIO(b"{}")
-            puts.append(request.full_url)
+            if request.get_method() == "PUT":
+                puts.append(request.full_url)
             return BytesIO(b"")
 
         cam_config = {
@@ -215,26 +219,150 @@ class LiveTests(unittest.TestCase):
             "user": "admin",
             "password": "pwd",
             "remoteid": "1",
-            "protocol": "onvif",
+            "protocol": "quvii",
         }
         with patch("main.sqlite3.connect") as connect, \
                 patch("main.get_nvr_channel_camera_config", return_value=cam_config), \
+                patch("main.probe_rtsp_video_setup", return_value="ok"), \
+                patch("main._update_persisted_channel_rtsp_path"), \
                 patch("main.urllib.request.urlopen", side_effect=fake_urlopen):
             connect.return_value.cursor.return_value.fetchone.return_value = (
                 "192.168.49.252", 34567, "admin", "nvrpass")
             stream_name = main.ensure_go2rtc_stream(4, 14, 1)
 
-            self.assertEqual(stream_name, "nvr_4_ch_14_s_1")
+            self.assertEqual(stream_name, "cam_ip_192_168_49_80_r1_s_1")
             self.assertEqual(
-                main.STREAM_RTSP_SOURCES.get("nvr_4_ch_14_s_1"),
+                main.STREAM_RTSP_SOURCES.get(stream_name),
                 "rtsp://admin:pwd@192.168.49.80:554/mode=real&idc=1&ids=1",
             )
+            self.assertEqual(main.STREAM_CONNECTION_INFO[stream_name]["mode"], "direct")
+            self.assertEqual(main.STREAM_CONNECTION_INFO[stream_name]["camera_ip"], "192.168.49.80")
             self.assertEqual(len(puts), 1)
-            # Direct camera stream must be registered as primary source before NVR relay
+            # Direct camera stream MUST NOT register the NVR RTSP URL (`192.168.49.252`) alongside it
             put_url = urllib.parse.unquote(puts[0])
             self.assertIn("src=rtsp://admin:pwd@192.168.49.80:554/mode=real&idc=1&ids=1#media=video", put_url)
-            self.assertIn("src=rtsp://admin:nvrpass@192.168.49.252:554/mode=real&idc=14&ids=1#media=video", put_url)
-            self.assertTrue(put_url.index("192.168.49.80") < put_url.index("192.168.49.252"))
+            self.assertNotIn("192.168.49.252", put_url)
+
+    def test_same_camera_ip_across_multiple_nvrs_shares_single_go2rtc_stream(self):
+        registered = set()
+        puts = []
+
+        def fake_urlopen(request, **kwargs):
+            if isinstance(request, str):
+                return BytesIO(json.dumps({n: {} for n in registered}).encode())
+            if request.get_method() == "PUT":
+                puts.append(request.full_url)
+                parsed_q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request.full_url).query))
+                registered.add(parsed_q["name"])
+            return BytesIO(b"")
+
+        shared_cam = {
+            "enabled": True, "ip": "192.168.49.64", "port": 34567,
+            "user": "admin", "password": "pwd", "remoteid": "1", "protocol": "kenik",
+        }
+        with patch("main.sqlite3.connect") as connect, \
+                patch("main.get_nvr_channel_camera_config", return_value=shared_cam), \
+                patch("main.probe_rtsp_video_setup", return_value="ok") as probe_mock, \
+                patch("main._update_persisted_channel_rtsp_path"), \
+                patch("main.urllib.request.urlopen", side_effect=fake_urlopen):
+            connect.return_value.cursor.return_value.fetchone.side_effect = [
+                ("192.168.49.248", 34567, "admin", "nvr2"),
+                ("192.168.49.253", 34567, "admin", "nvr5"),
+            ]
+            s1 = main.ensure_go2rtc_stream(2, 12, 2)
+            s2 = main.ensure_go2rtc_stream(5, 20, 2)
+
+        self.assertEqual(s1, s2)
+        self.assertEqual(s1, "cam_ip_192_168_49_64_r1_s_2")
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(probe_mock.call_count, 1)
+
+    def test_direct_camera_autodiscovers_dahua_rtsp_path_when_generic_protocol_used(self):
+        cam_config = {
+            "enabled": True, "ip": "192.168.49.4", "port": 80,
+            "user": "admin", "password": "pwd", "remoteid": "1", "protocol": "rtsp",
+        }
+
+        def fake_probe(ip, port, user, password, path, timeout=1.5):
+            if "/cam/realmonitor" in path:
+                return "ok"
+            return "not_found"
+
+        with patch("main.sqlite3.connect") as connect, \
+                patch("main.probe_rtsp_video_setup", side_effect=fake_probe), \
+                patch("main._update_persisted_channel_rtsp_path") as save_path:
+            connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
+            url, info = main.resolve_direct_camera_stream(1, 1, 2, "192.168.49.254", cam_config)
+
+        self.assertEqual(info["mode"], "direct")
+        self.assertEqual(url, "rtsp://admin:pwd@192.168.49.4:554/cam/realmonitor?channel=1&subtype=1#media=video")
+        save_path.assert_called_once()
+
+    def test_nvr_timeout_preserves_persisted_sqlite_camera_configs(self):
+        persisted = {
+            10: {
+                "enabled": True, "ip": "192.168.49.16", "port": 34567,
+                "user": "admin", "password": "pwd", "remoteid": "1",
+                "protocol": "quvii", "main_rtsp_path": "", "sub_rtsp_path": "",
+            }
+        }
+        with patch("main.sqlite3.connect") as connect, \
+                patch("main.tdk_send_command", return_value=None), \
+                patch("main._fetch_xm_netip_channel_cameras", return_value=(False, {})), \
+                patch("main._load_persisted_nvr_channel_cameras", return_value=persisted):
+            connect.return_value.execute.return_value.fetchone.return_value = (
+                "192.168.49.254", 34567, "admin", "nvrpass"
+            )
+            cfg = main.get_nvr_channel_camera_config(1, 10)
+
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["ip"], "192.168.49.16")
+
+    def test_falls_back_to_nvr_relay_only_when_camera_rejects_direct_session(self):
+        puts = []
+
+        def fake_urlopen(request, **kwargs):
+            if isinstance(request, str):
+                return BytesIO(b"{}")
+            if request.get_method() == "PUT":
+                puts.append(request.full_url)
+            return BytesIO(b"")
+
+        cam_config = {
+            "enabled": True, "ip": "192.168.49.71", "port": 34567,
+            "user": "admin", "password": "pwd", "remoteid": "1", "protocol": "kenik",
+        }
+        with patch("main.sqlite3.connect") as connect, \
+                patch("main.get_nvr_channel_camera_config", return_value=cam_config), \
+                patch("main.probe_rtsp_video_setup", return_value="busy"), \
+                patch("main.urllib.request.urlopen", side_effect=fake_urlopen):
+            connect.return_value.cursor.return_value.fetchone.return_value = (
+                "192.168.49.248", 34567, "admin", "nvrpass"
+            )
+            stream_name = main.ensure_go2rtc_stream(2, 1, 2)
+
+        self.assertEqual(stream_name, "nvr_2_ch_1_s_2")
+        self.assertEqual(main.STREAM_CONNECTION_INFO[stream_name]["mode"], "nvr_relay")
+        put_url = urllib.parse.unquote(puts[0])
+        self.assertIn("192.168.49.248", put_url)
+        self.assertNotIn("192.168.49.71", put_url)
+
+    def test_color_normalization_probes_go2rtc_multiplexer_before_direct_camera(self):
+        main.STREAM_COLOR_NORMALIZATION.clear()
+        probed_urls = []
+
+        def fake_run(cmd, **kwargs):
+            probed_urls.append(cmd[-1])
+            return MagicMock(returncode=0, stdout="color_space=bt709\n")
+
+        with patch("main.get_rtsp_url_for_stream", return_value="rtsp://192.168.49.41:554/mode=real&idc=1&ids=2"), \
+                patch("shutil.which", return_value="ffprobe"), \
+                patch("subprocess.run", side_effect=fake_run):
+            self.assertFalse(main.stream_needs_color_normalization("cam_ip_192_168_49_41_r1_s_2"))
+
+        self.assertEqual(len(probed_urls), 1)
+        self.assertIn("cam_ip_192_168_49_41_r1_s_2", probed_urls[0])
+        self.assertNotIn("192.168.49.41:554", probed_urls[0])
 
     def test_get_rtsp_url_for_stream_uses_channel_camera_config(self):
         main.STREAM_RTSP_SOURCES.clear()
@@ -245,9 +373,11 @@ class LiveTests(unittest.TestCase):
             "user": "admin",
             "password": "pwd",
             "remoteid": "1",
-            "protocol": "onvif",
+            "protocol": "quvii",
         }
-        with patch("main.get_nvr_channel_camera_config", return_value=cam_config):
+        with patch("main.get_nvr_channel_camera_config", return_value=cam_config), \
+                patch("main.sqlite3.connect") as connect:
+            connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
             url = main.get_rtsp_url_for_stream("nvr_4_ch_14_s_1")
             self.assertEqual(url, "rtsp://admin:pwd@192.168.49.80:554/mode=real&idc=1&ids=1")
 

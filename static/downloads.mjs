@@ -93,9 +93,100 @@ let directory = null;
 let ready = false;
 let activeDownload = null;
 let localTransferJobId = null;
+let trackedNoticeJobId = null;
+let lastJobs = [];
+let lastJobsFetchedAtMs = 0;
+let refreshInFlight = false;
+let lastActiveSignature = '';
+let lastHistorySignature = '';
 const pendingDestinations = new Map();
 const DOWNLOAD_CLIENT_KEY = 'nvr.download-client-id.v1';
-const element = id => document.getElementById(id);
+const element = id => (typeof document !== 'undefined' ? document.getElementById(id) : null);
+
+export function durationText(seconds) {
+    seconds = Math.max(0, Math.round(Number(seconds) || 0));
+    if (seconds >= 3600) {
+        const hours = Math.floor(seconds / 3600);
+        const minutes = Math.floor((seconds % 3600) / 60);
+        return `${hours} godz. ${minutes} min`;
+    }
+    const minutes = Math.floor(seconds / 60);
+    return minutes ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
+}
+
+export function formatSpeedBps(bps) {
+    const val = Number(bps) || 0;
+    if (val <= 0) return '';
+    if (val >= 1048576) return `${(val / 1048576).toFixed(1)} MB/s`;
+    if (val >= 1024) return `${Math.round(val / 1024)} KB/s`;
+    return `${Math.round(val)} B/s`;
+}
+
+export function formatMegabytes(bytes) {
+    return `${(Math.max(0, Number(bytes) || 0) / 1048576).toFixed(1)} MB`;
+}
+
+export function formatJobTelemetry(job) {
+    const rawPct = Math.max(0, Math.min(100, Number(job?.progress) || 0));
+    const percentText = job?.status === 'ready'
+        ? '100%'
+        : `${rawPct.toFixed(1)}%`;
+
+    if (job?.status === 'queued') {
+        const waitSec = Number(job.queue_wait_seconds) || 0;
+        const waitPart = waitSec > 0 ? `start za ok. ${durationText(waitSec)}` : 'zaraz startuje';
+        const primaryMeta = `Kolejka: #${job.queue_position || 1} · ${waitPart} · łącznie: ok. ${durationText(job.eta_seconds)}`;
+        let breakdownMeta = '';
+        if (job.anonymized) {
+            breakdownMeta = `Szacowany czas: pobieranie ok. ${durationText(job.download_eta_seconds)} + anonimizacja ok. ${durationText(job.anonymize_eta_seconds)} + kodowanie ok. ${durationText(job.encode_eta_seconds)}`;
+        } else if ((Number(job.download_eta_seconds) || 0) > 0) {
+            breakdownMeta = `Szacowany czas: pobieranie ok. ${durationText(job.download_eta_seconds)} + zapis pliku ok. ${durationText(job.encode_eta_seconds)}`;
+        }
+        return { progressValue: 0, percentText: 'Kolejka', speedText: '', primaryMeta, breakdownMeta };
+    }
+
+    const speedText = job?.phase === 'download' || (Number(job?.speed_bps) || 0) > 0
+        ? formatSpeedBps(job.speed_bps)
+        : '';
+    const parts = [];
+    const dlBytes = Number(job?.downloaded_bytes) || 0;
+    const expBytes = Number(job?.expected_bytes) || 0;
+    if (dlBytes > 0 && (job?.phase === 'download' || !job?.phase)) {
+        parts.push(expBytes >= dlBytes && expBytes > 0
+            ? `${formatMegabytes(dlBytes)} / ${formatMegabytes(expBytes)}`
+            : formatMegabytes(dlBytes));
+    }
+    parts.push(`trwa: ${durationText(job?.elapsed_seconds)}`);
+    parts.push(`do końca: ok. ${durationText(job?.eta_seconds)}`);
+
+    let breakdownMeta = '';
+    if (job?.anonymized) {
+        const dlRem = Number(job.download_eta_seconds) || 0;
+        const anonRem = Number(job.anonymize_eta_seconds) || 0;
+        const encRem = Number(job.encode_eta_seconds) || 0;
+        if (job.phase === 'download' || dlRem > 0.4) {
+            breakdownMeta = `Pozostało pobierania: ok. ${durationText(dlRem)} · następnie anonimizacja i kodowanie: ok. ${durationText(anonRem + encRem)}`;
+        } else if (job.phase === 'prep' || job.phase === 'anonymize' || anonRem > 0.4) {
+            breakdownMeta = `Anonimizacja: ok. ${durationText(anonRem)} · kodowanie końcowe: ok. ${durationText(encRem)}`;
+        } else if (encRem > 0) {
+            breakdownMeta = `Finalizacja pliku wynikowego: ok. ${durationText(encRem)}`;
+        }
+    } else {
+        const dlRem = Number(job?.download_eta_seconds) || 0;
+        const encRem = Number(job?.encode_eta_seconds) || 0;
+        if ((job?.phase === 'download' || dlRem > 0.4) && encRem >= 2) {
+            breakdownMeta = `Pobieranie z rejestratora: ok. ${durationText(dlRem)} · konwersja pliku: ok. ${durationText(encRem)}`;
+        }
+    }
+
+    return {
+        progressValue: rawPct,
+        percentText,
+        speedText,
+        primaryMeta: parts.join(' · '),
+        breakdownMeta,
+    };
+}
 
 function downloadClientId() {
     let value = localStorage.getItem(DOWNLOAD_CLIENT_KEY);
@@ -205,15 +296,29 @@ function transferMessage(text, state = 'working') {
 async function saveResponse(response, destination, controller) {
     let target = destination;
     let created = false;
+    const startedMs = performance.now();
+    let lastUiMs = 0;
     try {
         if (destination.directory) {
             target = { ...destination, ...await createUniqueFile(destination.directory, destination.name) };
             created = true;
         }
         await streamToFile(response, target.handle, (received, total) => {
+            const nowMs = performance.now();
+            if (received < total && (nowMs - lastUiMs) < 180) return;
+            lastUiMs = nowMs;
             const progress = element('download-progress');
-            if (total) { progress.max = total; progress.value = received; }
-            transferMessage(`Zapisywanie: ${(received / 1048576).toFixed(1)}${total ? ' / ' + (total / 1048576).toFixed(1) : ''} MB`);
+            if (progress && total) { progress.max = total; progress.value = received; }
+            const elapsedSec = Math.max(0.05, (nowMs - startedMs) / 1000);
+            const bps = received / elapsedSec;
+            const speedStr = formatSpeedBps(bps);
+            const etaStr = (total > received && bps > 1024)
+                ? ` · do końca: ok. ${durationText((total - received) / bps)}`
+                : '';
+            const pctStr = total ? ` (${((received / total) * 100).toFixed(1)}%)` : '';
+            transferMessage(
+                `Zapisywanie na dysku: ${formatMegabytes(received)}${total ? ' / ' + formatMegabytes(total) : ''}${pctStr}${speedStr ? ' · ' + speedStr : ''}${etaStr}`
+            );
         }, controller.signal);
         transferMessage(`Zapisano: ${target.directory ? target.directory.name + ' / ' : ''}${target.name}`, 'success');
     } catch (error) {
@@ -249,18 +354,18 @@ async function requestDownload(params) {
         }
         const job = await response.json();
         pendingDestinations.set(job.id, destination);
-        transferMessage('Nagranie dodano do kolejki. Postęp znajdziesz w zakładce Pobrania.', 'success');
+        trackedNoticeJobId = job.id;
+        transferMessage('Łączenie z rejestratorem — obliczanie postępu pobierania…', 'working');
+        const progressEl = element('download-progress');
+        if (progressEl) { progressEl.max = 100; progressEl.value = 0; }
+        element('download-cancel').hidden = true;
+        element('download-dismiss').hidden = false;
         await refreshDownloadJobs();
     } catch (error) {
+        trackedNoticeJobId = null;
         transferMessage(error.name === 'AbortError' ? 'Anulowano pobieranie.' : error.message || 'Nie udało się zapisać nagrania.',
                         error.name === 'AbortError' ? 'cancelled' : 'error');
     }
-}
-
-function durationText(seconds) {
-    seconds = Math.max(0, Math.round(seconds || 0));
-    const minutes = Math.floor(seconds / 60);
-    return minutes ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
 }
 
 function escapeHtml(value) {
@@ -312,46 +417,179 @@ export async function cancelDownloadJob(jobId) {
     }
 }
 
+function updateDownloadsTabBadge(activeJobs) {
+    const tabBtn = element('tab-btn-downloads');
+    if (!tabBtn) return;
+    let badge = tabBtn.querySelector('.download-tab-badge');
+    if (!activeJobs.length) {
+        if (badge) badge.remove();
+        return;
+    }
+    if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'download-tab-badge';
+        tabBtn.appendChild(badge);
+    }
+    const processing = activeJobs.find(j => j.status === 'processing') || activeJobs[0];
+    if (processing.status === 'processing') {
+        const pct = Math.round(Math.max(0, Math.min(99, Number(processing.progress) || 0)));
+        badge.textContent = activeJobs.length > 1
+            ? `${activeJobs.length} · ${pct}%`
+            : `${pct}% · ${durationText(processing.eta_seconds)}`;
+    } else {
+        badge.textContent = `${activeJobs.length} w kol.`;
+    }
+}
+
+function updateTrackedNotice(jobs) {
+    if (!trackedNoticeJobId || activeDownload) return;
+    const notice = element('download-notice');
+    if (!notice || notice.hidden) {
+        trackedNoticeJobId = null;
+        return;
+    }
+    const job = jobs.find(j => j.id === trackedNoticeJobId);
+    if (!job) return;
+    const progressEl = element('download-progress');
+    if (job.status === 'queued' || job.status === 'processing') {
+        const info = formatJobTelemetry(job);
+        notice.dataset.state = 'working';
+        const speedPart = info.speedText ? ` (${info.speedText})` : '';
+        element('download-transfer-message').textContent =
+            `${job.camera_name} — ${job.stage}: ${info.percentText}${speedPart} · ${info.primaryMeta}`;
+        if (progressEl) {
+            progressEl.hidden = false;
+            progressEl.max = 100;
+            progressEl.value = info.progressValue;
+        }
+        element('download-cancel').hidden = true;
+        element('download-dismiss').hidden = false;
+    } else if (job.status === 'ready') {
+        trackedNoticeJobId = null;
+        transferMessage(`Gotowe do zapisu (${job.camera_name}): przejdź do zakładki Pobrania i kliknij „Pobierz plik”.`, 'success');
+    } else if (job.status === 'failed') {
+        trackedNoticeJobId = null;
+        transferMessage(`Błąd przygotowania nagrania: ${job.error || 'nieznany błąd'}`, 'error');
+    } else if (job.status === 'cancelled') {
+        trackedNoticeJobId = null;
+        transferMessage('Pobieranie nagrania zostało zatrzymane.', 'cancelled');
+    }
+}
+
+function buildActiveCardHtml(job) {
+    const info = formatJobTelemetry(job);
+    const isQueued = job.status === 'queued';
+    return `<div class="download-job-card" data-job-card="${escapeHtml(job.id)}">
+        <div class="download-job-body">
+            <div class="download-job-header">
+                <div class="download-job-title"><strong>${escapeHtml(job.dvr_name)} / ${escapeHtml(job.camera_name)}</strong> — <span class="download-job-stage" data-role="stage">${escapeHtml(job.stage)}</span></div>
+                <span class="download-job-pct" data-role="pct">${escapeHtml(info.percentText)}</span>
+            </div>
+            <div class="download-bar-track"><div class="download-bar-fill${isQueued ? ' queued' : ''}" data-role="fill" style="width:${info.progressValue}%;"></div></div>
+            <div class="download-job-meta">
+                <span class="download-speed-pill" data-role="speed"${info.speedText ? '' : ' hidden'}>${escapeHtml(info.speedText)}</span>
+                <span data-role="primary">${escapeHtml(info.primaryMeta)}</span>
+            </div>
+            <div class="download-job-submeta" data-role="breakdown"${info.breakdownMeta ? '' : ' hidden'}>${escapeHtml(info.breakdownMeta)}</div>
+        </div>
+        <button type="button" class="btn-cancel-job" data-cancel-job="${escapeHtml(job.id)}" style="background:#8b2b2b; color:#fff; border:1px solid #a33; border-radius:4px; padding:6px 12px; font-size:12px; cursor:pointer; flex-shrink:0;">Zatrzymaj</button>
+    </div>`;
+}
+
+function updateActiveCardInPlace(card, job) {
+    const info = formatJobTelemetry(job);
+    const isQueued = job.status === 'queued';
+    const stageEl = card.querySelector('[data-role="stage"]');
+    const pctEl = card.querySelector('[data-role="pct"]');
+    const fillEl = card.querySelector('[data-role="fill"]');
+    const speedEl = card.querySelector('[data-role="speed"]');
+    const primaryEl = card.querySelector('[data-role="primary"]');
+    const breakdownEl = card.querySelector('[data-role="breakdown"]');
+    if (stageEl) stageEl.textContent = job.stage || '';
+    if (pctEl) pctEl.textContent = info.percentText;
+    if (fillEl) {
+        fillEl.classList.toggle('queued', isQueued);
+        fillEl.style.width = `${info.progressValue}%`;
+    }
+    if (speedEl) {
+        speedEl.hidden = !info.speedText;
+        if (info.speedText) speedEl.textContent = info.speedText;
+    }
+    if (primaryEl) primaryEl.textContent = info.primaryMeta;
+    if (breakdownEl) {
+        breakdownEl.hidden = !info.breakdownMeta;
+        breakdownEl.textContent = info.breakdownMeta || '';
+    }
+}
+
+function historyStatusHtml(job) {
+    if (job.status === 'ready') return '<span style="color:#81c784;">Gotowe</span>';
+    if (job.status === 'failed') return `<span style="color:#e57373;">Błąd: ${escapeHtml(job.error || 'nieznany')}</span>`;
+    if (job.status === 'cancelled') return '<span style="color:#e0a96d;">Anulowano</span>';
+    if (job.status === 'queued') {
+        return `W kolejce (#${job.queue_position || 1}) · ok. ${durationText(job.eta_seconds)}`;
+    }
+    const info = formatJobTelemetry(job);
+    const speedSuffix = info.speedText ? ` · ${escapeHtml(info.speedText)}` : '';
+    return `${escapeHtml(job.stage)} — <strong>${escapeHtml(info.percentText)}</strong>${speedSuffix} <span style="color:#9aa3ad; font-size:11.5px;">(ok. ${escapeHtml(durationText(job.eta_seconds))})</span>`;
+}
+
 function renderDownloadJobs(jobs) {
+    lastJobs = jobs;
+    const active = jobs.filter(job => ['queued', 'processing'].includes(job.status));
+    updateDownloadsTabBadge(active);
+    updateTrackedNotice(jobs);
+
     const current = element('download-jobs-current');
     const history = element('download-jobs-history');
     if (!current || !history) return;
-    const active = jobs.filter(job => ['queued', 'processing'].includes(job.status));
+
     const transfer = localTransferJobId ? jobs.find(job => job.id === localTransferJobId) : null;
-    current.innerHTML = (transfer ? `<div style="margin:8px 0;"><strong>${escapeHtml(transfer.camera_name)}</strong> — pobieranie pliku do komputera…</div>` : '')
-        + (active.length ? active.map(job => {
-        const suffix = job.status === 'queued'
-            ? `kolejka: ${job.queue_position}, orientacyjnie: ${durationText(job.eta_seconds)}`
-            : `${job.progress}% · trwa: ${durationText(job.elapsed_seconds)} · do końca: ok. ${durationText(job.eta_seconds)}`;
-        return `<div style="margin:8px 0; display:flex; align-items:center; justify-content:space-between; gap:12px; background:#2a2a2a; padding:8px 12px; border-radius:4px; border:1px solid #444;">
-            <div style="flex:1;"><strong>${escapeHtml(job.camera_name)}</strong> — ${escapeHtml(job.stage)}<br><progress max="100" value="${job.progress}"></progress> <span style="font-size:12px; color:#bbb;">${suffix}</span></div>
-            <button type="button" class="btn-cancel-job" data-cancel-job="${job.id}" style="background:#8b2b2b; color:#fff; border:1px solid #a33; border-radius:4px; padding:6px 12px; font-size:12px; cursor:pointer;">Zatrzymaj</button>
-        </div>`;
-    }).join('') : (transfer ? '' : 'Brak aktywnych pobrań.'));
-    history.innerHTML = jobs.length ? jobs.map(job => {
-        const status = job.status === 'ready' ? '<span style="color:#81c784;">Gotowe</span>'
-            : job.status === 'failed' ? `<span style="color:#e57373;">Błąd: ${escapeHtml(job.error || 'nieznany')}</span>`
-            : job.status === 'cancelled' ? '<span style="color:#e0a96d;">Anulowano</span>'
-            : job.status === 'queued' ? `W kolejce (${job.queue_position})` : `${job.stage} — ${job.progress}%`;
-        let action = '';
-        if (job.status === 'ready') {
-            action = `<button type="button" data-download-job="${job.id}" data-download-name="${escapeHtml(job.result_name)}">Pobierz plik</button>`;
-        } else if (['queued', 'processing'].includes(job.status)) {
-            action = `<button type="button" data-cancel-job="${job.id}" style="background:#8b2b2b; color:#fff; border:1px solid #a33; border-radius:4px; padding:4px 8px; font-size:11px; cursor:pointer;">Zatrzymaj</button>`;
+    const activeSig = `${transfer ? transfer.id : ''}|${active.map(j => `${j.id}:${j.status}`).join(',')}`;
+    if (activeSig !== lastActiveSignature) {
+        lastActiveSignature = activeSig;
+        current.innerHTML = (transfer ? `<div style="margin:8px 0;"><strong>${escapeHtml(transfer.camera_name)}</strong> — zapisywanie gotowego pliku na dysku…</div>` : '')
+            + (active.length ? active.map(buildActiveCardHtml).join('') : (transfer ? '' : 'Brak aktywnych pobrań.'));
+    } else {
+        for (const job of active) {
+            const card = current.querySelector(`[data-job-card="${CSS.escape(job.id)}"]`);
+            if (card) updateActiveCardInPlace(card, job);
         }
-        return `<tr><td>${new Date(job.created_at * 1000).toLocaleString()}</td><td>${escapeHtml(job.dvr_name)} / ${escapeHtml(job.camera_name)}</td><td>${escapeHtml(job.recording_date)} ${escapeHtml(job.start_time)}–${escapeHtml(job.end_time)}</td><td>${job.anonymized ? 'Tak' : 'Nie'}</td><td>${status}</td><td>${action}</td></tr>`;
-    }).join('') : '<tr><td colspan="6" class="devices-result-empty">Nie ma jeszcze pobrań.</td></tr>';
-    history.querySelectorAll('[data-download-job]').forEach(button => button.addEventListener('click', () => saveQueuedJob(button.dataset.downloadJob, button.dataset.downloadName)));
-    document.querySelectorAll('[data-cancel-job]').forEach(button => button.addEventListener('click', () => cancelDownloadJob(button.dataset.cancelJob)));
+    }
+
+    const histSig = jobs.map(j => `${j.id}:${j.status}:${j.result_name || ''}:${j.error || ''}`).join('|');
+    if (histSig !== lastHistorySignature) {
+        lastHistorySignature = histSig;
+        window.checkCacheSize?.();
+        history.innerHTML = jobs.length ? jobs.map(job => {
+            let action = '';
+            if (job.status === 'ready') {
+                action = `<button type="button" data-download-job="${escapeHtml(job.id)}" data-download-name="${escapeHtml(job.result_name)}">Pobierz plik</button>`;
+            } else if (['queued', 'processing'].includes(job.status)) {
+                action = `<button type="button" data-cancel-job="${escapeHtml(job.id)}" style="background:#8b2b2b; color:#fff; border:1px solid #a33; border-radius:4px; padding:4px 8px; font-size:11px; cursor:pointer;">Zatrzymaj</button>`;
+            }
+            return `<tr><td>${new Date(job.created_at * 1000).toLocaleString()}</td><td>${escapeHtml(job.dvr_name)} / ${escapeHtml(job.camera_name)}</td><td>${escapeHtml(job.recording_date)} ${escapeHtml(job.start_time)}–${escapeHtml(job.end_time)}</td><td>${job.anonymized ? 'Tak' : 'Nie'}</td><td data-history-status="${escapeHtml(job.id)}">${historyStatusHtml(job)}</td><td>${action}</td></tr>`;
+        }).join('') : '<tr><td colspan="6" class="devices-result-empty">Nie ma jeszcze pobrań.</td></tr>';
+    } else {
+        for (const job of active) {
+            const cell = history.querySelector(`[data-history-status="${CSS.escape(job.id)}"]`);
+            if (cell) cell.innerHTML = historyStatusHtml(job);
+        }
+    }
 }
 
 export async function refreshDownloadJobs() {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || refreshInFlight) return;
+    refreshInFlight = true;
     try {
         const response = await fetch('/api/download-jobs', { cache: 'no-store', headers: downloadHeaders() });
         if (!response.ok) return;
+        lastJobsFetchedAtMs = Date.now();
         renderDownloadJobs((await response.json()).jobs || []);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+        refreshInFlight = false;
+    }
 }
 
 function downloadsTabIsVisible() {
@@ -359,9 +597,31 @@ function downloadsTabIsVisible() {
     return Boolean(view && view.style.display !== 'none');
 }
 
-async function refreshVisibleDownloadJobs() {
-    if (!downloadsTabIsVisible()) return;
-    await refreshDownloadJobs();
+function hasActiveDownloadJobs() {
+    return lastJobs.some(job => job.status === 'queued' || job.status === 'processing');
+}
+
+let lastCacheCheckMs = 0;
+
+function settingsTabIsVisible() {
+    const view = element('view-settings');
+    return Boolean(view && view.style.display !== 'none');
+}
+
+async function pollDownloadJobsTick() {
+    const active = hasActiveDownloadJobs();
+    const visible = downloadsTabIsVisible();
+    if (active) {
+        await refreshDownloadJobs();
+        if ((visible || settingsTabIsVisible()) && (Date.now() - lastCacheCheckMs) >= 2000) {
+            lastCacheCheckMs = Date.now();
+            window.checkCacheSize?.();
+        }
+        return;
+    }
+    if (visible && (Date.now() - lastJobsFetchedAtMs) >= 3000) {
+        await refreshDownloadJobs();
+    }
 }
 
 async function initialize() {
@@ -385,10 +645,25 @@ async function initialize() {
         }
     });
     element('download-cancel').addEventListener('click', () => activeDownload?.abort());
-    element('download-dismiss').addEventListener('click', () => { element('download-notice').hidden = true; });
-    // The history is only relevant in its own tab. Polling it globally every
-    // three seconds created needless requests while working with devices.
-    window.setInterval(refreshVisibleDownloadJobs, 10000);
+    element('download-dismiss').addEventListener('click', () => {
+        trackedNoticeJobId = null;
+        element('download-notice').hidden = true;
+    });
+    element('download-jobs-current')?.addEventListener('click', event => {
+        const cancelBtn = event.target.closest('[data-cancel-job]');
+        if (cancelBtn) cancelDownloadJob(cancelBtn.dataset.cancelJob);
+    });
+    element('download-jobs-history')?.addEventListener('click', event => {
+        const downloadBtn = event.target.closest('[data-download-job]');
+        if (downloadBtn) {
+            saveQueuedJob(downloadBtn.dataset.downloadJob, downloadBtn.dataset.downloadName);
+            return;
+        }
+        const cancelBtn = event.target.closest('[data-cancel-job]');
+        if (cancelBtn) cancelDownloadJob(cancelBtn.dataset.cancelJob);
+    });
+    void refreshDownloadJobs();
+    window.setInterval(pollDownloadJobsTick, 1000);
 }
 
 if (typeof document !== 'undefined') {

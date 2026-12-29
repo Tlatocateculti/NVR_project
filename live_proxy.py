@@ -6,7 +6,12 @@ import threading
 def ffmpeg_command(binary, source, normalize_color=False):
     command = [
         binary, "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-rtsp_transport", "tcp", "-timeout", "15000000", "-i", source,
+        "-rtsp_transport", "tcp", "-timeout", "15000000",
+    ]
+    if str(source).lower().startswith("rtsp://"):
+        command += ["-allowed_media_types", "video"]
+    command += [
+        "-i", source,
         "-map", "0:v:0", "-an",
     ]
     if normalize_color:

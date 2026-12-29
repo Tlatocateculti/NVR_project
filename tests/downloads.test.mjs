@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeSettings, suggestedFilename, createUniqueFile, streamToFile } from '../static/downloads.mjs';
+import {
+    normalizeSettings,
+    suggestedFilename,
+    createUniqueFile,
+    streamToFile,
+    formatSpeedBps,
+    formatJobTelemetry,
+} from '../static/downloads.mjs';
 
 test('stored settings reject unknown formats and preserve explicit choices', () => {
     assert.deepEqual(normalizeSettings({ format: 'exe', quality: 'invalid', askEveryTime: 'yes' }),
@@ -84,4 +91,48 @@ test('a failed transfer never commits partial data', async () => {
     await assert.rejects(streamToFile(response, handle), /connection lost/);
     assert.equal(state.value, 'existing file');
     assert.equal(state.aborted, true);
+});
+
+test('telemetry formatting reports live download speed and omits anonymization when disabled', () => {
+    assert.equal(formatSpeedBps(4.5 * 1048576), '4.5 MB/s');
+    assert.equal(formatSpeedBps(512 * 1024), '512 KB/s');
+
+    const plainJob = formatJobTelemetry({
+        status: 'processing',
+        phase: 'download',
+        progress: 37.4,
+        anonymized: false,
+        speed_bps: 5 * 1048576,
+        downloaded_bytes: 25 * 1048576,
+        expected_bytes: 75 * 1048576,
+        elapsed_seconds: 5,
+        download_eta_seconds: 10,
+        anonymize_eta_seconds: 0,
+        encode_eta_seconds: 1,
+        eta_seconds: 11,
+    });
+    assert.equal(plainJob.percentText, '37.4%');
+    assert.equal(plainJob.speedText, '5.0 MB/s');
+    assert.match(plainJob.primaryMeta, /25\.0 MB \/ 75\.0 MB/);
+    assert.match(plainJob.primaryMeta, /do końca: ok\. 11 s/);
+    assert.doesNotMatch(plainJob.primaryMeta, /anonimizacj/i);
+    assert.doesNotMatch(plainJob.breakdownMeta, /anonimizacj/i);
+
+    const anonJob = formatJobTelemetry({
+        status: 'processing',
+        phase: 'download',
+        progress: 12.8,
+        anonymized: true,
+        speed_bps: 4 * 1048576,
+        downloaded_bytes: 16 * 1048576,
+        expected_bytes: 40 * 1048576,
+        elapsed_seconds: 4,
+        download_eta_seconds: 6,
+        anonymize_eta_seconds: 70,
+        encode_eta_seconds: 4,
+        eta_seconds: 80,
+    });
+    assert.equal(anonJob.percentText, '12.8%');
+    assert.equal(anonJob.speedText, '4.0 MB/s');
+    assert.match(anonJob.breakdownMeta, /anonimizacja i kodowanie: ok\. 1 min 14 s/);
 });

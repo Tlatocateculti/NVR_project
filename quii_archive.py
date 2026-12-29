@@ -385,18 +385,22 @@ def archive_frames(ip, port, user, password, recording, start, end):
             yield payload
 
 
-def save_video(ip, port, user, password, selections, target: Path, is_cancelled=None):
+def save_video(ip, port, user, password, selections, target: Path, is_cancelled=None, progress_callback=None):
     """Remove the vendor envelope, preserving real H.264/HEVC video bytes."""
     codec = nominal_fps = None
     count = total = 0
     duration = 0.0
     limit = int(os.environ.get("ARCHIVE_MAX_BYTES", str(4 * 1024**3)))
+    total_clip_sec = sum(max(0.0, (end - start).total_seconds()) for _, start, end in selections)
+    completed_clip_sec = 0.0
+    last_progress_at = 0.0
     with target.open("wb") as output:
         for recording, start, end in selections:
             have_keyframe = False
             first_timestamp = last_timestamp = None
             intervals = deque(maxlen=256)
             segment_count = 0
+            seg_span_sec = max(0.0, (end - start).total_seconds())
             for payload in archive_frames(ip, port, user, password, recording, start, end):
                 if is_cancelled and is_cancelled():
                     raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
@@ -438,12 +442,25 @@ def save_video(ip, port, user, password, selections, target: Path, is_cancelled=
                     raise ArchiveError("Nagranie przekracza limit rozmiaru. Wybierz krótszy zakres.")
                 output.write(payload[20:])
                 count += 1
+                if progress_callback:
+                    now = time.monotonic()
+                    if count == 1 or (now - last_progress_at) >= 0.25:
+                        seg_done = min(seg_span_sec, max(0.0, (timestamp - start).total_seconds()))
+                        elapsed_clip_sec = completed_clip_sec + seg_done
+                        fraction = min(1.0, elapsed_clip_sec / total_clip_sec) if total_clip_sec > 0 else 0.0
+                        progress_callback(fraction, total, elapsed_clip_sec, total_clip_sec)
+                        last_progress_at = now
             if segment_count:
                 frame_duration = median(intervals) if intervals else (
                     1 / nominal_fps if nominal_fps else None)
                 if frame_duration is None:
                     raise ArchiveError("Brak znaczników tempa obrazu w archiwum.")
                 duration += (last_timestamp - first_timestamp).total_seconds() + frame_duration
+            completed_clip_sec += seg_span_sec
+            if progress_callback and count > 0:
+                fraction = min(1.0, completed_clip_sec / total_clip_sec) if total_clip_sec > 0 else 1.0
+                progress_callback(fraction, total, completed_clip_sec, total_clip_sec)
+                last_progress_at = time.monotonic()
     if count == 0:
         raise ArchiveError("Brak obrazu w wybranym zakresie archiwum.")
     if duration <= 0:
@@ -451,7 +468,68 @@ def save_video(ip, port, user, password, selections, target: Path, is_cancelled=
     return codec, count / duration, count
 
 
-def convert_video(source: Path, target: Path, codec, fps, preview=False, quality="original", source_is_container=False, target_fps=None):
+def extract_archive_jpeg(ip, port, user, password, recording: Recording,
+                         target_time: datetime) -> tuple[bytes, datetime]:
+    """Fetch a single keyframe around target_time from NVR archive and decode a 640px JPEG."""
+    binary = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")
+    if not binary:
+        raise ArchiveError("Brak FFmpeg na serwerze do wygenerowania miniatury.")
+    snap_start = max(recording.start, min(target_time, recording.end - timedelta(seconds=5)))
+    snap_end = min(recording.end, snap_start + timedelta(seconds=12))
+    if snap_end <= snap_start:
+        snap_start, snap_end = recording.start, recording.end
+
+    raw_bytes = bytearray()
+    codec = None
+    captured_at = snap_start
+    frames_after_keyframe = 0
+
+    for payload in archive_frames(ip, port, user, password, recording, snap_start, snap_end):
+        if len(payload) < 24 or payload[:3] != b"\0\0\x01" or payload[3] not in (0xe0, 0xe1):
+            continue
+        size = struct.unpack_from("<I", payload, 4)[0]
+        if size != len(payload) - 20:
+            continue
+        if codec is None:
+            if payload[3] != 0xe1:
+                continue
+            codec = {1: "h264", 2: "hevc"}.get(payload[14])
+            if codec is None:
+                raise ArchiveError("Nieobsługiwany kodek obrazu dla miniatury.")
+            captured_at = frame_time(payload)
+            raw_bytes.extend(payload[20:])
+        else:
+            raw_bytes.extend(payload[20:])
+            frames_after_keyframe += 1
+            if frames_after_keyframe >= 2 or len(raw_bytes) >= 768 * 1024:
+                break
+
+    if not raw_bytes or codec is None:
+        raise ArchiveError("Nie znaleziono klatki kluczowej w wybranym miejscu archiwum.")
+
+    proc = subprocess.run(
+        [
+            binary, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", codec, "-i", "pipe:0",
+            "-frames:v", "1",
+            "-vf", "scale='min(640,iw)':-2",
+            "-q:v", "4",
+            "-f", "image2", "-vcodec", "mjpeg", "pipe:1",
+        ],
+        input=bytes(raw_bytes),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.startswith(b"\xff\xd8"):
+        raise ArchiveError("Nie udało się zdekodować miniatury JPEG z klatki archiwum.")
+    return proc.stdout, captured_at
+
+
+def convert_video(source: Path, target: Path, codec, fps, preview=False, quality="original",
+                  source_is_container=False, target_fps=None, progress_callback=None,
+                  expected_duration_sec: float | None = None, is_cancelled=None):
     if quality not in ("original", "1080p", "720p", "480p"):
         raise ArchiveError("Nieprawidłowy profil jakości nagrania.")
     binary = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")
@@ -482,14 +560,65 @@ def convert_video(source: Path, target: Path, codec, fps, preview=False, quality
             arguments += ["-tag:v", "hvc1"]
     if target.suffix.lower() == ".mp4":
         arguments += ["-movflags", "+faststart"]
-    arguments += [str(target)]
+    timeout_sec = (600 if preview or (quality == "original" and not target_fps)
+                   else int(os.environ.get("ARCHIVE_CONVERT_TIMEOUT", "3600")))
+    if progress_callback is None and is_cancelled is None:
+        arguments += [str(target)]
+        try:
+            result = subprocess.run(arguments, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    timeout=timeout_sec, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ArchiveError("Przekroczono czas konwersji nagrania.") from exc
+        if result.returncode or not target.exists() or target.stat().st_size == 0:
+            raise ArchiveError("FFmpeg nie zdołał przetworzyć rzeczywistego nagrania.")
+        return
+
+    arguments += ["-progress", "pipe:1", "-stats_period", "0.3", str(target)]
+    process = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout_sec
+    pending = b""
     try:
-        result = subprocess.run(arguments, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                timeout=600 if preview or (quality == "original" and not target_fps) else
-                                int(os.environ.get("ARCHIVE_CONVERT_TIMEOUT", "3600")), check=False)
+        fd = process.stdout.fileno() if process.stdout is not None else -1
+        while fd >= 0:
+            if is_cancelled and is_cancelled():
+                process.kill()
+                process.wait()
+                raise ArchiveCancelled("Konwersja materiału została anulowana przez użytkownika.")
+            if time.monotonic() > deadline:
+                process.kill()
+                process.wait()
+                raise ArchiveError("Przekroczono czas konwersji nagrania.")
+            ready, _, _ = select.select([fd], [], [], 0.25)
+            if not ready:
+                if process.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                line = line.strip()
+                if line.startswith(b"out_time_us="):
+                    raw_val = line.split(b"=", 1)[1].strip()
+                    if raw_val.lstrip(b"-").isdigit():
+                        out_sec = max(0.0, int(raw_val) / 1_000_000.0)
+                        if progress_callback and expected_duration_sec and expected_duration_sec > 0:
+                            progress_callback(min(1.0, out_sec / expected_duration_sec), out_sec)
+                elif line == b"progress=end":
+                    if progress_callback:
+                        progress_callback(1.0, float(expected_duration_sec or 0.0))
+        remaining = max(1.0, deadline - time.monotonic())
+        process.wait(timeout=remaining)
     except subprocess.TimeoutExpired as exc:
+        process.kill()
+        process.wait()
         raise ArchiveError("Przekroczono czas konwersji nagrania.") from exc
-    if result.returncode or not target.exists() or target.stat().st_size == 0:
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+    if process.returncode or not target.exists() or target.stat().st_size == 0:
         raise ArchiveError("FFmpeg nie zdołał przetworzyć rzeczywistego nagrania.")
 
 
@@ -555,9 +684,28 @@ def anonymize_faces(source: Path, target: Path, progress_callback=None, is_cance
     max_hold_frames = max(15, min(120, int(fps * 3.5)))
     frame_number = 0
     emitted_count = 0
+    total_frames = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+    last_progress_at = 0.0
     buffer = deque()
     tracks = []
     next_track_id = 1
+
+    def report_anonymize_progress(force=False):
+        nonlocal last_progress_at, total_frames
+        if not progress_callback:
+            return
+        now = time.monotonic()
+        if not force and (now - last_progress_at) < 0.25:
+            return
+        if total_frames <= 0:
+            total_frames = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        if total_frames > 0:
+            denom = max(total_frames, frame_number)
+            weighted = (0.80 * frame_number + 0.20 * emitted_count) / denom
+            progress_callback(min(1.0, max(0.0, weighted)))
+        else:
+            progress_callback(None)
+        last_progress_at = now
 
     def detect_frame_candidates(frame):
         # 1. Direct head detections
@@ -705,9 +853,7 @@ def anonymize_faces(source: Path, target: Path, progress_callback=None, is_cance
 
         process.stdin.write(target_frame.tobytes())
         emitted_count += 1
-        if progress_callback and emitted_count % 20 == 0:
-            total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-            progress_callback(min(1.0, emitted_count / total_frames) if total_frames > 0 else None)
+        report_anonymize_progress()
 
     try:
         while True:
@@ -771,6 +917,7 @@ def anonymize_faces(source: Path, target: Path, progress_callback=None, is_cance
 
             buffer.append((frame_number, frame))
             frame_number += 1
+            report_anonymize_progress(force=(frame_number == 1))
 
             while len(buffer) > lookahead_window:
                 emit_buffered_frame()

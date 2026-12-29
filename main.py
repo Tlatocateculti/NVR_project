@@ -3,6 +3,7 @@ from fastapi.responses import Response, StreamingResponse, FileResponse, JSONRes
 from starlette.background import BackgroundTask
 from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
+from collections import deque
 from contextlib import asynccontextmanager
 from typing import Literal
 from threading import BoundedSemaphore, Event, Lock, Thread
@@ -17,7 +18,16 @@ import tempfile
 import logging
 import mimetypes
 import html
-from quii_archive import ArchiveError, ArchiveCancelled, Recording, save_video, convert_video, anonymize_faces
+from quii_archive import (
+    ArchiveError,
+    ArchiveCancelled,
+    Recording,
+    anonymize_faces,
+    anonymize_worker_count,
+    convert_video,
+    extract_archive_jpeg,
+    save_video,
+)
 from local_runtime import LocalRelay
 from live_proxy import open_mp4_proxy
 from auth import callback_url, oauth, settings as auth_settings
@@ -48,6 +58,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 async def app_lifespan(app):
     local_relay.start()
     download_jobs.start()
+    Thread(target=warm_direct_camera_inventory, daemon=True, name="nvr-direct-cam-warmup").start()
     scheduler = asyncio.create_task(time_sync_scheduler())
     try:
         yield
@@ -72,8 +83,14 @@ GO2RTC_RTSP = os.environ.get(
 LIVE_STREAM_LOCK = Lock()
 LIVE_STREAM_SIGNATURES = {}
 STREAM_RTSP_SOURCES: dict[str, str] = {}
+STREAM_CONNECTION_INFO: dict[str, dict] = {}
+DVR_CHANNEL_STREAM_KEYS: dict[tuple[int, int], set[str]] = {}
 STREAM_COLOR_NORMALIZATION: dict[str, bool] = {}
 HIKVISION_NVR_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+NVR_CONFIG_LOCKS_GUARD = Lock()
+NVR_CONFIG_LOCKS: dict[int, Lock] = {}
+DIRECT_CAMERA_PROBE_LOCK = Lock()
+DIRECT_CAMERA_PROBE_CACHE: dict[tuple[str, str, int], tuple[float, dict]] = {}
 # Some NVR firmwares silently cap ContentMgmt/search at 64 matches even when
 # maxResults is higher.  Keep this explicit so calendar search can split a
 # saturated time range instead of silently omitting later days.
@@ -452,6 +469,16 @@ def init_db():
         c.execute("ALTER TABLE download_jobs ADD COLUMN fps TEXT NOT NULL DEFAULT 'original'")
     except sqlite3.OperationalError:
         pass
+    for migration_sql in (
+        "ALTER TABLE download_jobs ADD COLUMN clip_duration_seconds REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE download_jobs ADD COLUMN download_seconds REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE download_jobs ADD COLUMN process_seconds REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE download_jobs ADD COLUMN downloaded_bytes INTEGER NOT NULL DEFAULT 0",
+    ):
+        try:
+            c.execute(migration_sql)
+        except sqlite3.OperationalError:
+            pass
     try:
         c.execute("ALTER TABLE discovery_scan_networks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
     except sqlite3.OperationalError:
@@ -476,6 +503,19 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS nvr_channel_credentials
                  (dvr_id INTEGER NOT NULL, channel_number INTEGER NOT NULL,
                   password TEXT NOT NULL,
+                  PRIMARY KEY(dvr_id, channel_number))''')
+    c.execute('''CREATE TABLE IF NOT EXISTS nvr_channel_cameras
+                 (dvr_id INTEGER NOT NULL, channel_number INTEGER NOT NULL,
+                  enabled INTEGER NOT NULL DEFAULT 1,
+                  cam_ip TEXT NOT NULL,
+                  cam_port INTEGER NOT NULL DEFAULT 554,
+                  cam_user TEXT NOT NULL DEFAULT '',
+                  cam_password TEXT NOT NULL DEFAULT '',
+                  remoteid TEXT NOT NULL DEFAULT '1',
+                  protocol TEXT NOT NULL DEFAULT '',
+                  main_rtsp_path TEXT NOT NULL DEFAULT '',
+                  sub_rtsp_path TEXT NOT NULL DEFAULT '',
+                  updated_at REAL NOT NULL DEFAULT 0,
                   PRIMARY KEY(dvr_id, channel_number))''')
     # Connection state is transient and must never be persisted as part of a
     # channel name. Remove labels written by older versions of the application.
@@ -733,8 +773,22 @@ def hikvision_playback_uri_for_span(playback_uri: str, start: datetime, end: dat
                                     urllib.parse.urlencode(updated), parts.fragment))
 
 
+def hikvision_expected_bytes_from_uri(playback_uri: str) -> int:
+    """Extract embedded byte size hint from Hikvision ISAPI playbackURI query if present."""
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(playback_uri).query)
+        for key, values in query.items():
+            if key.lower() == "size" and values:
+                raw = str(values[0]).strip()
+                if raw.isdigit():
+                    return max(0, int(raw))
+    except ValueError:
+        pass
+    return 0
+
+
 def hikvision_download_video(ip: str, user: str, password: str, playback_uri: str,
-                             target: Path, is_cancelled=None) -> tuple[str, float, int]:
+                             target: Path, is_cancelled=None, progress_callback=None) -> tuple[str, float, int]:
     """Download a Hikvision archive segment returned by ISAPI search.
 
     The ``ContentMgmt/download`` endpoint returns a media container; FFmpeg is
@@ -754,19 +808,33 @@ def hikvision_download_video(ip: str, user: str, password: str, playback_uri: st
     request = urllib.request.Request(url, data=payload,
                                      headers={"Content-Type": "application/xml; charset=utf-8"}, method="POST")
     total = 0
+    uri_expected = hikvision_expected_bytes_from_uri(playback_uri)
     limit = int(os.environ.get("ARCHIVE_MAX_BYTES", str(4 * 1024**3)))
+    last_progress_at = 0.0
     try:
         with opener.open(request, timeout=30) as response, target.open("wb") as output:
+            header_len = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
+            header_expected = int(header_len) if header_len and str(header_len).strip().isdigit() else 0
+            expected_bytes = header_expected if header_expected > 0 else uri_expected
+            chunk_index = 0
             while True:
                 if is_cancelled and is_cancelled():
                     raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
-                chunk = response.read(1024 * 1024)
+                chunk = response.read(131072)
                 if not chunk:
                     break
+                chunk_index += 1
                 total += len(chunk)
                 if total > limit:
                     raise ArchiveError("Nagranie przekracza limit rozmiaru. Wybierz krótszy zakres.")
                 output.write(chunk)
+                if progress_callback:
+                    now = time_module.monotonic()
+                    if chunk_index == 1 or (now - last_progress_at) >= 0.25:
+                        progress_callback(total, expected_bytes)
+                        last_progress_at = now
+            if progress_callback and total > 0:
+                progress_callback(total, max(expected_bytes, total))
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
         raise ArchiveError("Nie udało się pobrać nagrania z Hikvision przez ISAPI.") from exc
     if total == 0:
@@ -860,87 +928,748 @@ def nvr_rtsp_url(ip: str, user: str, password: str, channel: int, stream: int,
 
 NVR_CHANNEL_CONFIGS_CACHE: dict[int, tuple[float, dict[int, dict]]] = {}
 NVR_CHANNEL_CONFIGS_TTL = 300  # seconds
+NVR_CHANNEL_CONFIGS_FALLBACK_TTL = 30  # seconds when using persisted SQLite fallback
+DIRECT_CAMERA_OK_TTL = 600  # seconds
+DIRECT_CAMERA_RETRY_TTL = 45  # seconds before retrying direct connection after busy/unreachable
+CAMERA_PROBE_LOCKS_GUARD = Lock()
+CAMERA_PROBE_LOCKS: dict[str, Lock] = {}
+
+
+def _nvr_config_lock(dvr_id: int) -> Lock:
+    with NVR_CONFIG_LOCKS_GUARD:
+        return NVR_CONFIG_LOCKS.setdefault(dvr_id, Lock())
+
+
+def _camera_probe_lock(cam_ip: str) -> Lock:
+    with CAMERA_PROBE_LOCKS_GUARD:
+        return CAMERA_PROBE_LOCKS.setdefault(cam_ip, Lock())
+
+
+def canonical_direct_stream_name(cam_ip: str, remote_id: str | int = "1", stream_id: int = 2) -> str:
+    """Canonical go2rtc stream key per physical camera IP + profile to deduplicate connections across NVRs."""
+    ip_slug = re.sub(r"[^0-9a-zA-Z]+", "_", cam_ip.strip()).strip("_")
+    rem_slug = re.sub(r"[^0-9a-zA-Z]+", "_", str(remote_id or "1").strip()).strip("_") or "1"
+    return f"cam_ip_{ip_slug}_r{rem_slug}_s_{stream_id}"
 
 
 def resolve_masked_channel_password(dvr_id: int, channel_number: int,
-                                    raw_password: str, nvr_password: str) -> str:
-    """Resolve a usable camera password when newer R008.40xx firmware masks it as '******'."""
-    if raw_password and set(raw_password) != {"*"}:
-        return raw_password
+                                    raw_password: str | None, nvr_password: str,
+                                    cam_ip: str = "") -> str:
+    """Resolve a usable camera password when firmware masks ('******') or omits it."""
+    is_masked = raw_password is None or (bool(raw_password) and set(raw_password) == {"*"})
     try:
         with sqlite3.connect("data/dvrs.db") as conn:
             override = conn.execute(
                 "SELECT password FROM nvr_channel_credentials WHERE dvr_id = ? AND channel_number = ?",
                 (dvr_id, channel_number),
             ).fetchone()
-        if override and override[0]:
-            return override[0]
+            if isinstance(override, tuple) and override and override[0]:
+                return override[0]
+            if not is_masked and raw_password:
+                return raw_password
+            if cam_ip:
+                cam_row = conn.execute(
+                    "SELECT password FROM cameras WHERE ip = ? AND password IS NOT NULL AND password != ''",
+                    (cam_ip,),
+                ).fetchone()
+                if isinstance(cam_row, tuple) and cam_row and cam_row[0]:
+                    return cam_row[0]
+                shared_row = conn.execute(
+                    """SELECT cam_password FROM nvr_channel_cameras
+                       WHERE cam_ip = ? AND cam_password IS NOT NULL AND cam_password != ''
+                       ORDER BY updated_at DESC LIMIT 1""",
+                    (cam_ip,),
+                ).fetchone()
+                if isinstance(shared_row, tuple) and shared_row and shared_row[0] and set(shared_row[0]) != {"*"}:
+                    return shared_row[0]
     except sqlite3.Error:
-        pass
+        if not is_masked and raw_password is not None:
+            return raw_password
+    if not is_masked and raw_password == "":
+        return ""
     return nvr_password
+
+
+CAMERA_THUMB_DIR = Path("data/camera-thumbnails")
+
+
+def purge_channel_orientation_thumbnails(dvr_id: int, channel_number: int | None = None) -> None:
+    """Remove cached orientation thumbnails when a channel or camera assignment changes."""
+    if not CAMERA_THUMB_DIR.exists():
+        return
+    prefix = (
+        f"nvr_{dvr_id}_ch_{channel_number}_"
+        if channel_number is not None
+        else f"nvr_{dvr_id}_ch_"
+    )
+    for item in CAMERA_THUMB_DIR.glob(f"{prefix}*"):
+        try:
+            item.unlink()
+        except OSError:
+            pass
 
 
 def invalidate_nvr_channel_streams(dvr_id: int, channel_number: int | None = None) -> None:
     """Drop cached direct-camera configs and go2rtc stream signatures after a channel edit."""
-    NVR_CHANNEL_CONFIGS_CACHE.pop(dvr_id, None)
+    purge_channel_orientation_thumbnails(dvr_id, channel_number)
+    cached = NVR_CHANNEL_CONFIGS_CACHE.pop(dvr_id, None)
+    affected_ips: set[str] = set()
+    if cached:
+        for ch_num, cfg in cached[1].items():
+            if channel_number is None or ch_num == channel_number:
+                if cfg.get("ip"):
+                    affected_ips.add(cfg["ip"])
+    with DIRECT_CAMERA_PROBE_LOCK:
+        if affected_ips:
+            for key in [k for k in DIRECT_CAMERA_PROBE_CACHE if k[0] in affected_ips]:
+                DIRECT_CAMERA_PROBE_CACHE.pop(key, None)
+        elif channel_number is None:
+            DIRECT_CAMERA_PROBE_CACHE.clear()
+
     prefix = (
         f"nvr_{dvr_id}_ch_{channel_number}_s_"
         if channel_number is not None
         else f"nvr_{dvr_id}_ch_"
     )
     with LIVE_STREAM_LOCK:
-        stale = [key for key in LIVE_STREAM_SIGNATURES if key.startswith(prefix)]
+        stale = {key for key in LIVE_STREAM_SIGNATURES if key.startswith(prefix)}
+        for (did, ch_num), names in list(DVR_CHANNEL_STREAM_KEYS.items()):
+            if did == dvr_id and (channel_number is None or ch_num == channel_number):
+                stale.update(names)
+                DVR_CHANNEL_STREAM_KEYS.pop((did, ch_num), None)
         for key in stale:
             LIVE_STREAM_SIGNATURES.pop(key, None)
             STREAM_RTSP_SOURCES.pop(key, None)
+            STREAM_CONNECTION_INFO.pop(key, None)
+
+
+def _load_persisted_nvr_channel_cameras(dvr_id: int) -> dict[int, dict]:
+    configs: dict[int, dict] = {}
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            rows = conn.execute(
+                """SELECT channel_number, enabled, cam_ip, cam_port, cam_user, cam_password,
+                          remoteid, protocol, main_rtsp_path, sub_rtsp_path
+                   FROM nvr_channel_cameras WHERE dvr_id = ?""",
+                (dvr_id,),
+            ).fetchall()
+        if not isinstance(rows, list):
+            return configs
+        for row in rows:
+            if not isinstance(row, tuple) or len(row) != 10:
+                continue
+            ch_num, enabled, cam_ip, cam_port, cam_user, cam_pw, remoteid, proto, main_path, sub_path = row
+            if not cam_ip:
+                continue
+            configs[int(ch_num)] = {
+                "enabled": bool(enabled),
+                "ip": cam_ip,
+                "port": int(cam_port or 554),
+                "user": cam_user or "",
+                "password": cam_pw or "",
+                "remoteid": str(remoteid or "1"),
+                "protocol": (proto or "").lower(),
+                "main_rtsp_path": main_path or "",
+                "sub_rtsp_path": sub_path or "",
+            }
+    except Exception:
+        return {}
+    return configs
+
+
+def _save_persisted_nvr_channel_cameras(dvr_id: int, configs: dict[int, dict]) -> None:
+    now = time.time()
+    try:
+        existing = _load_persisted_nvr_channel_cameras(dvr_id)
+        rows = []
+        for ch_num, cfg in configs.items():
+            prev = existing.get(ch_num)
+            same_endpoint = bool(prev and prev.get("ip") == cfg.get("ip"))
+            main_path = cfg.get("main_rtsp_path") or (prev.get("main_rtsp_path", "") if same_endpoint else "")
+            sub_path = cfg.get("sub_rtsp_path") or (prev.get("sub_rtsp_path", "") if same_endpoint else "")
+            cfg["main_rtsp_path"] = main_path
+            cfg["sub_rtsp_path"] = sub_path
+            rows.append((
+                dvr_id,
+                int(ch_num),
+                1 if cfg.get("enabled", True) else 0,
+                cfg.get("ip", ""),
+                int(cfg.get("port") or 554),
+                cfg.get("user") or "",
+                cfg.get("password") or "",
+                str(cfg.get("remoteid") or "1"),
+                (cfg.get("protocol") or "").lower(),
+                main_path,
+                sub_path,
+                now,
+            ))
+        with sqlite3.connect("data/dvrs.db") as conn:
+            conn.execute("DELETE FROM nvr_channel_cameras WHERE dvr_id = ?", (dvr_id,))
+            if rows:
+                conn.executemany(
+                    """INSERT INTO nvr_channel_cameras
+                       (dvr_id, channel_number, enabled, cam_ip, cam_port, cam_user, cam_password,
+                        remoteid, protocol, main_rtsp_path, sub_rtsp_path, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _update_persisted_channel_rtsp_path(dvr_id: int, channel: int, stream_id: int,
+                                        path: str, verified_password: str | None = None) -> None:
+    col = "main_rtsp_path" if stream_id == 1 else "sub_rtsp_path"
+    cached = NVR_CHANNEL_CONFIGS_CACHE.get(dvr_id)
+    if cached and channel in cached[1]:
+        cached[1][channel][col] = path
+        if verified_password is not None:
+            cached[1][channel]["password"] = verified_password
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            if verified_password is not None:
+                conn.execute(
+                    f"UPDATE nvr_channel_cameras SET {col} = ?, cam_password = ?, updated_at = ? WHERE dvr_id = ? AND channel_number = ?",
+                    (path, verified_password, time.time(), dvr_id, channel),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE nvr_channel_cameras SET {col} = ?, updated_at = ? WHERE dvr_id = ? AND channel_number = ?",
+                    (path, time.time(), dvr_id, channel),
+                )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _extract_custom_rtsp_path(raw_param: str) -> tuple[int | None, str]:
+    cleaned = (raw_param or "").strip()
+    if not cleaned:
+        return None, ""
+    if cleaned.lower().startswith("rtsp://"):
+        parsed = urllib.parse.urlsplit(cleaned)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        return parsed.port or 554, path
+    if cleaned.startswith("/"):
+        return None, cleaned
+    return None, ""
+
+
+def _fetch_xm_netip_channel_cameras(dvr_id: int, ip: str, port: int,
+                                    user: str, password: str) -> tuple[bool, dict[int, dict]]:
+    """Best-effort extraction of digital channel camera IPs from XM/Xiongmai NETIP NVRs."""
+    configs: dict[int, dict] = {}
+    if not _tcp_port_reachable(ip, port, timeout=1.5):
+        return False, configs
+    cam = SafeDVRIPCam(ip, user=user, password=password, port=port)
+    try:
+        ok, _ = cam.safe_login()
+        if not ok:
+            return False, configs
+        session_hex = f"0x{cam.session:08X}"
+        res = cam.send(1042, {"Name": "NetWork.RemoteDeviceV3", "SessionID": session_hex})
+        items = res.get("NetWork.RemoteDeviceV3") if isinstance(res, dict) else None
+        if not isinstance(items, list):
+            return False, configs
+        for idx, entry in enumerate(items, start=1):
+            if not isinstance(entry, dict):
+                continue
+            conns = entry.get("ConnInfo") if isinstance(entry.get("ConnInfo"), list) else [entry]
+            chosen = next((c for c in conns if isinstance(c, dict) and c.get("Enable") and c.get("IP")), None)
+            if not chosen:
+                chosen = next((c for c in conns if isinstance(c, dict) and c.get("IP")), None)
+            if not chosen:
+                continue
+            cam_ip = str(chosen.get("IP") or "").strip()
+            if not cam_ip or cam_ip in ("0.0.0.0", "127.0.0.1", ip):
+                continue
+            raw_pw = chosen.get("Password")
+            cam_pw = resolve_masked_channel_password(
+                dvr_id, idx, str(raw_pw) if raw_pw is not None else None, password, cam_ip=cam_ip
+            )
+            configs[idx] = {
+                "enabled": bool(entry.get("Enable", chosen.get("Enable", True))),
+                "ip": cam_ip,
+                "port": int(chosen.get("Port") or 554),
+                "user": str(chosen.get("UserName") or "admin").strip(),
+                "password": cam_pw,
+                "alt_password": password if cam_pw != password else "",
+                "remoteid": str(chosen.get("RemoteChannel") or 1),
+                "protocol": str(chosen.get("ProtocolType") or "").strip().lower(),
+            }
+        return True, configs
+    except Exception:
+        return False, configs
+    finally:
+        try:
+            cam.close()
+        except Exception:
+            pass
 
 
 def get_nvr_channel_camera_config(dvr_id: int, channel: int) -> dict | None:
-    """Retrieve direct camera connection parameters for an NVR channel if available."""
+    """Retrieve direct camera connection parameters for an NVR channel, backed by SQLite."""
     now = time.time()
     cached = NVR_CHANNEL_CONFIGS_CACHE.get(dvr_id)
     if cached and (now - cached[0] < NVR_CHANNEL_CONFIGS_TTL):
         return cached[1].get(channel)
 
-    try:
-        conn = sqlite3.connect("data/dvrs.db")
+    lock = _nvr_config_lock(dvr_id)
+    with lock:
+        now = time.time()
+        cached = NVR_CHANNEL_CONFIGS_CACHE.get(dvr_id)
+        if cached and (now - cached[0] < NVR_CHANNEL_CONFIGS_TTL):
+            return cached[1].get(channel)
+
         try:
-            row = conn.execute("SELECT ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
-        finally:
-            conn.close()
-        if not row:
+            conn = sqlite3.connect("data/dvrs.db")
+            try:
+                row = conn.execute("SELECT ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
+            finally:
+                conn.close()
+            if not isinstance(row, tuple) or len(row) != 4:
+                return None
+            ip, port, user, password = row
+            configs: dict[int, dict] = {}
+            fetched_ok = False
+
+            hikvision = False if port == 34567 else is_hikvision_nvr(ip, user, password)
+            if hikvision:
+                raw = hikvision_isapi_get(ip, user, password, "/ISAPI/ContentMgmt/InputProxy/channels", timeout=6)
+                if raw:
+                    try:
+                        h_root = ET.fromstring(raw)
+                        if xml_local_name(h_root) == "InputProxyChannelList":
+                            fetched_ok = True
+                            for item in h_root.iter():
+                                if xml_local_name(item) != "InputProxyChannel":
+                                    continue
+                                cid = xml_descendant_text(item, "id")
+                                if not cid.isdigit():
+                                    continue
+                                ch_num = int(cid)
+                                desc = next((c for c in item.iter() if xml_local_name(c) == "sourceInputPortDescriptor"), None)
+                                if desc is None:
+                                    continue
+                                cam_ip = xml_descendant_text(desc, "ipAddress").strip()
+                                if not cam_ip or cam_ip in ("0.0.0.0", "127.0.0.1", ip):
+                                    continue
+                                port_txt = xml_descendant_text(desc, "managePortNo")
+                                cam_user = xml_descendant_text(desc, "userName").strip() or user
+                                proto = xml_descendant_text(desc, "proxyProtocol").strip().lower() or "hikvision"
+                                remote_num = xml_descendant_text(desc, " inputPort") or xml_descendant_text(desc, "srcInputPort") or "1"
+                                resolved_pw = resolve_masked_channel_password(
+                                    dvr_id, ch_num, None, password, cam_ip=cam_ip
+                                )
+                                configs[ch_num] = {
+                                    "enabled": True,
+                                    "ip": cam_ip,
+                                    "port": int(port_txt) if port_txt.isdigit() else 8000,
+                                    "user": cam_user,
+                                    "password": resolved_pw,
+                                    "alt_password": "" if resolved_pw else password,
+                                    "remoteid": remote_num.strip() or "1",
+                                    "protocol": proto,
+                                }
+                    except ET.ParseError:
+                        fetched_ok = False
+            else:
+                root = tdk_send_command(ip, user, password, "get.channelmanagement.config", timeout=10)
+                if root is not None and root.findtext(".//error") in (None, "0"):
+                    fetched_ok = True
+                    for ch_elem in root.findall(".//channel"):
+                        ch_id_str = ch_elem.findtext("id")
+                        if not ch_id_str or not ch_id_str.isdigit():
+                            continue
+                        ch_num = int(ch_id_str)
+                        cfg = ch_elem.find("config")
+                        if cfg is None:
+                            continue
+                        cam_ip = (cfg.findtext("ipaddress") or "").strip()
+                        if not cam_ip or cam_ip in ("0.0.0.0", "127.0.0.1", ip):
+                            continue
+                        enabled_str = (cfg.findtext("enabled") or "").strip().lower()
+                        raw_cam_pw = cfg.findtext("password")
+                        resolved_pw = resolve_masked_channel_password(
+                            dvr_id, ch_num, raw_cam_pw, password, cam_ip=cam_ip
+                        )
+                        _, main_custom = _extract_custom_rtsp_path(cfg.findtext("mainparam") or "")
+                        custom_port, sub_custom = _extract_custom_rtsp_path(cfg.findtext("subparam") or "")
+                        mgmt_port = int(cfg.findtext("port") or 554) if (cfg.findtext("port") or "").isdigit() else 554
+                        configs[ch_num] = {
+                            "enabled": enabled_str in ("true", "1", ""),
+                            "ip": cam_ip,
+                            "port": custom_port or mgmt_port,
+                            "user": (cfg.findtext("username") or "").strip(),
+                            "password": resolved_pw,
+                            "alt_password": password if resolved_pw != password else "",
+                            "remoteid": (cfg.findtext("remoteid") or "1").strip() or "1",
+                            "protocol": (cfg.findtext("protocol") or "").strip().lower(),
+                            "main_rtsp_path": main_custom,
+                            "sub_rtsp_path": sub_custom,
+                        }
+                elif port == 34567:
+                    fetched_ok, configs = _fetch_xm_netip_channel_cameras(dvr_id, ip, port, user, password)
+
+            if fetched_ok:
+                _save_persisted_nvr_channel_cameras(dvr_id, configs)
+                NVR_CHANNEL_CONFIGS_CACHE[dvr_id] = (now, configs)
+                return configs.get(channel)
+
+            # Never wipe out known camera IPs with {} when an NVR times out under load!
+            persisted = _load_persisted_nvr_channel_cameras(dvr_id)
+            if persisted:
+                NVR_CHANNEL_CONFIGS_CACHE[dvr_id] = (
+                    now - NVR_CHANNEL_CONFIGS_TTL + NVR_CHANNEL_CONFIGS_FALLBACK_TTL,
+                    persisted,
+                )
+                return persisted.get(channel)
             return None
-        ip, port, user, password = row
-        root = tdk_send_command(ip, user, password, "get.channelmanagement.config", timeout=5)
-        configs: dict[int, dict] = {}
-        if root is not None and root.findtext(".//error") in (None, "0"):
-            for ch_elem in root.findall(".//channel"):
-                ch_id_str = ch_elem.findtext("id")
-                if not ch_id_str or not ch_id_str.isdigit():
-                    continue
-                ch_num = int(ch_id_str)
-                cfg = ch_elem.find("config")
-                if cfg is None:
-                    continue
-                cam_ip = (cfg.findtext("ipaddress") or "").strip()
-                if not cam_ip or cam_ip in ("0.0.0.0", "127.0.0.1", ip):
-                    continue
-                enabled_str = (cfg.findtext("enabled") or "").strip().lower()
-                raw_cam_pw = cfg.findtext("password") or ""
-                resolved_pw = resolve_masked_channel_password(dvr_id, ch_num, raw_cam_pw, password)
-                configs[ch_num] = {
-                    "enabled": enabled_str in ("true", "1"),
-                    "ip": cam_ip,
-                    "port": int(cfg.findtext("port") or 554) if (cfg.findtext("port") or "").isdigit() else 554,
-                    "user": (cfg.findtext("username") or "").strip(),
-                    "password": resolved_pw,
-                    "remoteid": (cfg.findtext("remoteid") or "1").strip() or "1",
-                    "protocol": (cfg.findtext("protocol") or "").strip().lower(),
-                }
-        NVR_CHANNEL_CONFIGS_CACHE[dvr_id] = (now, configs)
-        return configs.get(channel)
+        except Exception:
+            return None
+
+
+def _tcp_port_reachable(ip: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _read_rtsp_message(sock: socket.socket) -> tuple[int, dict[str, str], str]:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > 65536:
+            break
+    sep = buf.find(b"\r\n\r\n")
+    if sep == -1:
+        return 0, {}, ""
+    raw_headers = buf[:sep].decode("latin1", errors="replace")
+    rest = buf[sep + 4:]
+    lines = raw_headers.split("\r\n")
+    m_status = re.match(r"^RTSP/\d+\.\d+\s+(\d+)", lines[0] if lines else "")
+    status = int(m_status.group(1)) if m_status else 0
+    headers: dict[str, str] = {}
+    auth_challenges: list[str] = []
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        if kl == "www-authenticate":
+            auth_challenges.append(v.strip())
+        headers[kl] = v.strip()
+    if auth_challenges:
+        # Prefer Digest over Basic when both are offered.
+        digest_ch = next((c for c in auth_challenges if c.lower().startswith("digest")), None)
+        headers["www-authenticate"] = digest_ch or auth_challenges[0]
+    content_len = int(headers.get("content-length", "0")) if headers.get("content-length", "").isdigit() else 0
+    while len(rest) < content_len and len(rest) < 65536:
+        chunk = sock.recv(min(4096, content_len - len(rest)))
+        if not chunk:
+            break
+        rest += chunk
+    return status, headers, rest[:content_len].decode("utf-8", errors="replace")
+
+
+def _build_rtsp_auth_header(challenge: str, method: str, uri: str, user: str, password: str) -> str:
+    if challenge.lower().startswith("digest"):
+        m_realm = re.search(r'realm="([^"]*)"', challenge, re.I)
+        m_nonce = re.search(r'nonce="([^"]*)"', challenge, re.I)
+        m_qop = re.search(r'qop="([^"]*)"', challenge, re.I)
+        realm = m_realm.group(1) if m_realm else ""
+        nonce = m_nonce.group(1) if m_nonce else ""
+        ha1 = hashlib.md5(f"{user}:{realm}:{password}".encode("utf-8")).hexdigest()
+        ha2 = hashlib.md5(f"{method}:{uri}".encode("utf-8")).hexdigest()
+        if m_qop and "auth" in [q.strip() for q in m_qop.group(1).split(",")]:
+            nc = "00000001"
+            cnonce = "0a4f113b"
+            resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode("utf-8")).hexdigest()
+            return (f'Digest username="{user}", realm="{realm}", nonce="{nonce}", uri="{uri}", '
+                    f'qop=auth, nc={nc}, cnonce="{cnonce}", response="{resp}"')
+        resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+        return f'Digest username="{user}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}"'
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
+
+
+def _extract_sdp_video_setup_uri(sdp: str, content_base: str) -> str:
+    session_control = "*"
+    video_control: str | None = None
+    in_media: str | None = None
+    for raw_line in sdp.splitlines():
+        line = raw_line.strip()
+        if line.startswith("m="):
+            in_media = line[2:].split(None, 1)[0].lower()
+            continue
+        if line.startswith("a=control:"):
+            ctrl = line[len("a=control:"):].strip()
+            if in_media is None:
+                session_control = ctrl
+            elif in_media == "video" and video_control is None:
+                video_control = ctrl
+    chosen = video_control if video_control is not None else session_control
+    if chosen.lower().startswith("rtsp://"):
+        return chosen
+    if chosen in ("", "*"):
+        return content_base
+    if content_base.endswith("/"):
+        return content_base + chosen.lstrip("/")
+    return content_base + "/" + chosen.lstrip("/")
+
+
+def probe_rtsp_video_setup(ip: str, port: int, user: str, password: str,
+                           path: str, timeout: float = 1.5) -> str:
+    """Fast pure-Python RTSP DESCRIBE + video SETUP + immediate TEARDOWN check.
+
+    Returns one of: ``'ok'``, ``'unauthorized'``, ``'not_found'``, ``'busy'``, ``'unreachable'``.
+    Immediately tears down any created RTSP session so the camera's stream slot is free for go2rtc.
+    """
+    norm_path = path if path.startswith("/") else f"/{path}"
+    base_uri = f"rtsp://{ip}:{port}{norm_path}"
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            cseq = 1
+            sock.sendall(
+                f"DESCRIBE {base_uri} RTSP/1.0\r\nCSeq: {cseq}\r\nAccept: application/sdp\r\n\r\n".encode("utf-8")
+            )
+            status, headers, sdp = _read_rtsp_message(sock)
+            challenge = headers.get("www-authenticate", "")
+            if status == 401 and challenge and (user or password):
+                cseq += 1
+                auth_hdr = _build_rtsp_auth_header(challenge, "DESCRIBE", base_uri, user, password)
+                sock.sendall(
+                    (f"DESCRIBE {base_uri} RTSP/1.0\r\nCSeq: {cseq}\r\n"
+                     f"Authorization: {auth_hdr}\r\nAccept: application/sdp\r\n\r\n").encode("utf-8")
+                )
+                status, headers, sdp = _read_rtsp_message(sock)
+                challenge = headers.get("www-authenticate", challenge)
+
+            if status in (401, 403):
+                return "unauthorized"
+            if status == 404:
+                return "not_found"
+            if status != 200:
+                return "busy" if status > 0 else "unreachable"
+            if "m=video" not in sdp.lower():
+                return "not_found"
+
+            content_base = headers.get("content-base") or headers.get("content-location") or base_uri
+            setup_uri = _extract_sdp_video_setup_uri(sdp, content_base)
+            cseq += 1
+            setup_auth = (
+                f"Authorization: {_build_rtsp_auth_header(challenge, 'SETUP', setup_uri, user, password)}\r\n"
+                if challenge and (user or password) else ""
+            )
+            sock.sendall(
+                (f"SETUP {setup_uri} RTSP/1.0\r\nCSeq: {cseq}\r\n{setup_auth}"
+                 f"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n").encode("utf-8")
+            )
+            s_status, s_headers, _ = _read_rtsp_message(sock)
+            if s_status == 401 and s_headers.get("www-authenticate") and (user or password):
+                challenge = s_headers["www-authenticate"]
+                cseq += 1
+                setup_auth = f"Authorization: {_build_rtsp_auth_header(challenge, 'SETUP', setup_uri, user, password)}\r\n"
+                sock.sendall(
+                    (f"SETUP {setup_uri} RTSP/1.0\r\nCSeq: {cseq}\r\n{setup_auth}"
+                     f"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n").encode("utf-8")
+                )
+                s_status, s_headers, _ = _read_rtsp_message(sock)
+
+            session_raw = s_headers.get("session", "")
+            if session_raw:
+                session_id = session_raw.split(";", 1)[0].strip()
+                cseq += 1
+                td_auth = (
+                    f"Authorization: {_build_rtsp_auth_header(challenge, 'TEARDOWN', content_base, user, password)}\r\n"
+                    if challenge and (user or password) else ""
+                )
+                try:
+                    sock.sendall(
+                        (f"TEARDOWN {content_base} RTSP/1.0\r\nCSeq: {cseq}\r\n"
+                         f"Session: {session_id}\r\n{td_auth}\r\n").encode("utf-8")
+                    )
+                except OSError:
+                    pass
+
+            if s_status == 200:
+                return "ok"
+            if s_status in (401, 403):
+                return "unauthorized"
+            if s_status == 404:
+                return "not_found"
+            return "busy"
+    except OSError:
+        return "unreachable"
+
+
+def _candidate_direct_rtsp_paths(cam_cfg: dict, stream_id: int) -> list[tuple[int, str]]:
+    cam_ip = cam_cfg["ip"]
+    remote_id = str(cam_cfg.get("remoteid") or "1").strip() or "1"
+    rem_int = int(remote_id) if remote_id.isdigit() else 1
+    proto = (cam_cfg.get("protocol") or "").strip().lower()
+    cfg_port = int(cam_cfg.get("port") or 554)
+    rtsp_port = cfg_port if cfg_port in (554, 8554, 10554) else 554
+
+    candidates: list[tuple[int, str]] = []
+
+    def add(p: int, path: str) -> None:
+        norm = path if path.startswith("/") else f"/{path}"
+        if (p, norm) not in candidates:
+            candidates.append((p, norm))
+
+    saved_path = cam_cfg.get("main_rtsp_path" if stream_id == 1 else "sub_rtsp_path") or ""
+    if saved_path:
+        add(rtsp_port, saved_path)
+
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            standalone = conn.execute(
+                "SELECT port, rtsp_path FROM cameras WHERE ip = ?", (cam_ip,)
+            ).fetchone()
+        if isinstance(standalone, tuple) and len(standalone) == 2 and standalone[1] and standalone[1].strip() not in ("", "/"):
+            add(int(standalone[0] or 554), camera_rtsp_path_for_stream(standalone[1], stream_id))
     except Exception:
-        return None
+        pass
+
+    qv_path = f"/mode=real&idc={remote_id}&ids={stream_id}"
+    qv_stream_path = f"/stream?mode=real&idc={remote_id}&ids={stream_id}"
+    dahua_path = f"/cam/realmonitor?channel={remote_id}&subtype={0 if stream_id == 1 else 1}"
+    hik_path = hikvision_rtsp_path(rem_int, stream_id)
+
+    if proto == "hikvision":
+        add(rtsp_port, hik_path)
+    elif proto == "dahua":
+        add(rtsp_port, dahua_path)
+    elif proto in ("quvii", "kenik", ""):
+        add(rtsp_port, qv_path)
+        add(rtsp_port, qv_stream_path)
+    elif proto == "onvif":
+        profiles = onvif_rtsp_profiles(cam_ip, cam_cfg.get("user") or "", cam_cfg.get("password") or "")
+        if stream_id in profiles:
+            add(*profiles[stream_id])
+        add(rtsp_port, qv_path)
+        add(rtsp_port, qv_stream_path)
+
+    # Cross-vendor fallbacks when protocol is generic ('rtsp'/'onvif') or mislabelled
+    add(rtsp_port, qv_path)
+    add(rtsp_port, qv_stream_path)
+    add(rtsp_port, dahua_path)
+    add(rtsp_port, hik_path)
+    return candidates
+
+
+def resolve_direct_camera_stream(dvr_id: int, channel: int, stream_id: int,
+                                 nvr_ip: str, cam_cfg: dict) -> tuple[str | None, dict]:
+    """Verify and build a direct-to-camera RTSP URL, avoiding the NVR whenever possible."""
+    cam_ip = cam_cfg["ip"]
+    remote_id = str(cam_cfg.get("remoteid") or "1").strip() or "1"
+    cache_key = (cam_ip, remote_id, stream_id)
+    now = time.time()
+
+    with DIRECT_CAMERA_PROBE_LOCK:
+        cached = DIRECT_CAMERA_PROBE_CACHE.get(cache_key)
+        if cached and now < cached[0]:
+            entry = cached[1]
+            return entry.get("url"), dict(entry["info"])
+
+    cam_lock = _camera_probe_lock(cam_ip)
+    with cam_lock:
+        now = time.time()
+        with DIRECT_CAMERA_PROBE_LOCK:
+            cached = DIRECT_CAMERA_PROBE_CACHE.get(cache_key)
+            if cached and now < cached[0]:
+                entry = cached[1]
+                return entry.get("url"), dict(entry["info"])
+
+        cam_user = cam_cfg.get("user") or ""
+        pw_candidates = [cam_cfg.get("password") or ""]
+        alt_pw = cam_cfg.get("alt_password")
+        if alt_pw is not None and alt_pw not in pw_candidates:
+            pw_candidates.append(alt_pw)
+
+        candidates = _candidate_direct_rtsp_paths(cam_cfg, stream_id)
+        onvif_tried = (cam_cfg.get("protocol") or "").lower() == "onvif"
+        last_status = "unreachable"
+
+        for rtsp_port, path in candidates:
+            status = "unreachable"
+            chosen_pw = pw_candidates[0]
+            for pw in pw_candidates:
+                status = probe_rtsp_video_setup(cam_ip, rtsp_port, cam_user, pw, path)
+                if status == "ok":
+                    chosen_pw = pw
+                    break
+                if status != "unauthorized":
+                    break
+            last_status = status
+            if status == "ok":
+                url = camera_rtsp_url(cam_ip, rtsp_port, cam_user, chosen_pw, path)
+                _update_persisted_channel_rtsp_path(
+                    dvr_id, channel, stream_id, path,
+                    verified_password=chosen_pw if chosen_pw != cam_cfg.get("password") else None,
+                )
+                info = {"mode": "direct", "camera_ip": cam_ip, "rtsp_path": path, "reason": ""}
+                with DIRECT_CAMERA_PROBE_LOCK:
+                    DIRECT_CAMERA_PROBE_CACHE[cache_key] = (now + DIRECT_CAMERA_OK_TTL, {"url": url, "info": info})
+                return url, dict(info)
+            if status in ("unreachable", "busy"):
+                break
+
+        if last_status == "not_found" and not onvif_tried:
+            profiles = onvif_rtsp_profiles(cam_ip, cam_user, pw_candidates[0])
+            if stream_id in profiles:
+                o_port, o_path = profiles[stream_id]
+                if probe_rtsp_video_setup(cam_ip, o_port, cam_user, pw_candidates[0], o_path) == "ok":
+                    url = camera_rtsp_url(cam_ip, o_port, cam_user, pw_candidates[0], o_path)
+                    _update_persisted_channel_rtsp_path(dvr_id, channel, stream_id, o_path)
+                    info = {"mode": "direct", "camera_ip": cam_ip, "rtsp_path": o_path, "reason": ""}
+                    with DIRECT_CAMERA_PROBE_LOCK:
+                        DIRECT_CAMERA_PROBE_CACHE[cache_key] = (now + DIRECT_CAMERA_OK_TTL, {"url": url, "info": info})
+                    return url, dict(info)
+
+        # If neither camera nor NVR is reachable on the network (e.g. offline test runner or remote VPN down),
+        # keep the direct camera URL rather than downgrading to the NVR relay.
+        default_port, default_path = candidates[0]
+        fallback_direct = camera_rtsp_url(cam_ip, default_port, cam_user, pw_candidates[0], default_path)
+        if last_status == "unreachable" and not _tcp_port_reachable(nvr_ip, 554, timeout=0.5):
+            info = {"mode": "direct", "camera_ip": cam_ip, "rtsp_path": default_path, "reason": ""}
+            return fallback_direct, info
+
+        reason_map = {
+            "busy": "limit jednoczesnych sesji wideo bezpośrednio w kamerze",
+            "unauthorized": "kamera odrzuciła hasło bezpośrednie RTSP",
+            "not_found": "kamera nie udostępniła znanej ścieżki RTSP",
+            "unreachable": "kamera w izolowanej sieci PoE rejestratora lub offline",
+        }
+        info = {
+            "mode": "nvr_relay",
+            "camera_ip": cam_ip,
+            "rtsp_path": "",
+            "reason": reason_map.get(last_status, "brak bezpośredniego połączenia RTSP"),
+        }
+        with DIRECT_CAMERA_PROBE_LOCK:
+            DIRECT_CAMERA_PROBE_CACHE[cache_key] = (now + DIRECT_CAMERA_RETRY_TTL, {"url": None, "info": info})
+        return None, dict(info)
+
+
+def _delete_stale_go2rtc_stream(stream_name: str) -> None:
+    try:
+        del_req = urllib.request.Request(
+            f"{GO2RTC_API}/api/streams?src={urllib.parse.quote(stream_name)}", method="DELETE"
+        )
+        urllib.request.urlopen(del_req, timeout=2.0).read()
+    except Exception:
+        pass
 
 
 def ensure_go2rtc_stream(dvr_id: int, channel: int, stream: int = 2) -> str:
@@ -959,41 +1688,43 @@ def ensure_go2rtc_stream(dvr_id: int, channel: int, stream: int = 2) -> str:
 
     ip, port, user, password = row
     stream_id = stream if stream in (1, 2) else 2
-    hikvision = is_hikvision_nvr(ip, user, password)
-    rtsp_qv = nvr_rtsp_url(ip, user, password, channel, stream_id, hikvision)
-    stream_name = f"nvr_{dvr_id}_ch_{channel}_s_{stream_id}"
+    hikvision = False if port == 34567 else is_hikvision_nvr(ip, user, password)
+    legacy_nvr_stream_name = f"nvr_{dvr_id}_ch_{channel}_s_{stream_id}"
 
-    # Prefer direct camera connection if channel is mapped to a known camera on the LAN
     direct_rtsp = None
-    cam_cfg = None if hikvision else get_nvr_channel_camera_config(dvr_id, channel)
+    conn_info: dict = {"mode": "nvr_relay", "camera_ip": None, "reason": "kanał bez bezpośredniego adresu IP kamery"}
+    cam_cfg = get_nvr_channel_camera_config(dvr_id, channel)
     if cam_cfg and cam_cfg.get("enabled", True) and cam_cfg.get("ip"):
-        cam_ip = cam_cfg["ip"]
-        cam_user = urllib.parse.quote(cam_cfg.get("user") or "", safe="")
-        cam_pass = urllib.parse.quote(cam_cfg.get("password") or "", safe="")
-        cam_cred = f"{cam_user}:{cam_pass}@" if cam_user or cam_pass else ""
-        remote_id = cam_cfg.get("remoteid") or "1"
-        direct_rtsp = f"rtsp://{cam_cred}{cam_ip}:554/mode=real&idc={remote_id}&ids={stream_id}#media=video"
+        direct_rtsp, conn_info = resolve_direct_camera_stream(dvr_id, channel, stream_id, ip, cam_cfg)
 
-    primary_url = direct_rtsp if direct_rtsp else rtsp_qv
-    STREAM_RTSP_SOURCES[stream_name] = primary_url.split("#")[0]
-
-    params = [("name", stream_name)]
     if direct_rtsp:
-        params.append(("src", direct_rtsp))
-        if stream_id == 1:
-            params.append(("src", f"ffmpeg:{direct_rtsp}#video=h264#timeout=15"))
+        remote_id = (cam_cfg.get("remoteid") if cam_cfg else "1") or "1"
+        stream_name = canonical_direct_stream_name(cam_cfg["ip"], remote_id, stream_id)
+        STREAM_RTSP_SOURCES[stream_name] = direct_rtsp.split("#")[0]
+        STREAM_RTSP_SOURCES[legacy_nvr_stream_name] = direct_rtsp.split("#")[0]
+        # Exclusive direct-camera registration: NEVER attach NVR RTSP (`rtsp_qv`) here,
+        # guaranteeing 0 bit/s of video load on the recorder and sharing one camera connection across NVRs.
+        params = [
+            ("name", stream_name),
+            ("src", direct_rtsp),
+            ("src", f"ffmpeg:{direct_rtsp}#video=h264#timeout=15"),
+        ]
+    else:
+        rtsp_qv = nvr_rtsp_url(ip, user, password, channel, stream_id, hikvision)
+        stream_name = legacy_nvr_stream_name
+        STREAM_RTSP_SOURCES[stream_name] = rtsp_qv.split("#")[0]
+        params = [
+            ("name", stream_name),
+            ("src", rtsp_qv),
+            ("src", f"ffmpeg:{rtsp_qv}#video=h264#timeout=15"),
+        ]
 
-    params.append(("src", rtsp_qv))
-    # Dla strumienia głównego (HQ, ids=1), który często jest kodowany w H.265 (HEVC),
-    # dodajemy drugie źródło ffmpeg->H.264, aby WebRTC działało w przeglądarkach bez wsparcia HEVC.
-    if stream_id == 1:
-        # This must use the camera/NVR RTSP URL, not ``stream_name`` itself.
-        # Referencing the stream being constructed creates a loop, so go2rtc
-        # never gets a decodable H.264 track for HEVC-only HQ sources.
-        params.append(("src", f"ffmpeg:{rtsp_qv}#video=h264#timeout=15"))
+    conn_info = {**conn_info, "dvr_id": dvr_id, "channel": channel, "stream": stream_id}
+    STREAM_CONNECTION_INFO[stream_name] = conn_info
 
     signature = hashlib.sha256(repr(params).encode("utf-8")).digest()
     with LIVE_STREAM_LOCK:
+        DVR_CHANNEL_STREAM_KEYS.setdefault((dvr_id, channel), set()).add(stream_name)
         if LIVE_STREAM_SIGNATURES.get(stream_name) == signature:
             with urllib.request.urlopen(f"{GO2RTC_API}/api/streams", timeout=5.0) as response:
                 if stream_name in json.load(response):
@@ -1002,7 +1733,33 @@ def ensure_go2rtc_stream(dvr_id: int, channel: int, stream: int = 2) -> str:
         put_req = urllib.request.Request(f"{GO2RTC_API}/api/streams?{query}", method="PUT")
         urllib.request.urlopen(put_req, timeout=5.0).read()
         LIVE_STREAM_SIGNATURES[stream_name] = signature
+        if direct_rtsp and stream_name != legacy_nvr_stream_name:
+            LIVE_STREAM_SIGNATURES.pop(legacy_nvr_stream_name, None)
+            _delete_stale_go2rtc_stream(legacy_nvr_stream_name)
     return stream_name
+
+
+def warm_direct_camera_inventory() -> None:
+    """Purge legacy NVR-bound streams from go2rtc and pre-cache NVR camera IP mappings into SQLite."""
+    try:
+        with urllib.request.urlopen(f"{GO2RTC_API}/api/streams", timeout=3.0) as resp:
+            active_streams = json.load(resp)
+        if isinstance(active_streams, dict):
+            for s_name in list(active_streams.keys()):
+                if re.match(r"^(?:nvr_\d+_ch_\d+|camera_\d+)_s_\d+$", s_name):
+                    _delete_stale_go2rtc_stream(s_name)
+    except Exception:
+        pass
+
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            dvr_ids = [r[0] for r in conn.execute("SELECT id FROM dvrs").fetchall() if isinstance(r, tuple)]
+    except Exception:
+        return
+
+    if dvr_ids:
+        with ThreadPoolExecutor(max_workers=min(6, len(dvr_ids))) as pool:
+            list(pool.map(lambda did: get_nvr_channel_camera_config(did, 1), dvr_ids))
 
 
 def camera_rtsp_url(ip: str, port: int, user: str, password: str, path: str) -> str:
@@ -1017,17 +1774,14 @@ def camera_rtsp_url(ip: str, port: int, user: str, password: str, path: str) -> 
 
 
 def camera_rtsp_path_for_stream(path: str, stream: int) -> str:
-    """Select the main profile for known Qualvision camera URLs.
-
-    Qualvision exposes its two live profiles at the same endpoint: ``ids=2``
-    is the substream and ``ids=1`` is the main (HQ) stream. Other vendors'
-    paths are left unchanged, so a manual RTSP path stays valid.
-    """
+    """Select the main/sub profile for known Qualvision, Hikvision and Dahua camera URLs."""
     if stream != 1:
         return path
     if re.search(r"/Streaming/Channels/\d+02(?:$|[/?])", path, re.I):
         return re.sub(r"(Streaming/Channels/\d+)02(?=$|[/?])", r"\g<1>01", path,
                       count=1, flags=re.I)
+    if re.search(r"([?&]subtype=)1(?=(&|$))", path, re.I):
+        return re.sub(r"([?&]subtype=)1(?=(&|$))", r"\g<1>0", path, count=1, flags=re.I)
     return re.sub(r"([?&]ids=)2(?=(&|$))", r"\g<1>1", path, count=1)
 
 
@@ -1175,48 +1929,57 @@ def onvif_soap_request(url: str, user: str, password: str, action: str, body: st
         return ET.fromstring(response.read())
 
 
-def onvif_rtsp_connection(ip: str, user: str, password: str) -> tuple[int, str] | None:
-    """Resolve an independent camera's RTSP URI from its ONVIF media profile."""
+def onvif_rtsp_profiles(ip: str, user: str, password: str) -> dict[int, tuple[int, str]]:
+    """Resolve main (1) and substream (2) RTSP URIs from a camera's ONVIF media profiles."""
     device_url = f"http://{ip}/onvif/device_service"
     capabilities = (
         '<tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl">'
         '<tds:Category>Media</tds:Category></tds:GetCapabilities>'
     )
+    resolved: dict[int, tuple[int, str]] = {}
     try:
         root = onvif_soap_request(device_url, user, password,
                                   "http://www.onvif.org/ver10/device/wsdl/GetCapabilities", capabilities)
         media_url = next((node.text for node in root.iter() if node.tag.endswith("XAddr")
                           and node.text and "media" in node.text.lower()), None)
         if not media_url:
-            return None
+            return resolved
         profiles = onvif_soap_request(
             media_url, user, password, "http://www.onvif.org/ver10/media/wsdl/GetProfiles",
             '<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>')
-        token = next((node.attrib.get("token") for node in profiles.iter()
-                      if node.tag.endswith("Profiles") and node.attrib.get("token")), None)
-        if not token:
-            return None
-        stream_body = (
-            '<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
-            'xmlns:tt="http://www.onvif.org/ver10/schema"><trt:StreamSetup>'
-            '<tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol>'
-            '</tt:Transport></trt:StreamSetup>'
-            f'<trt:ProfileToken>{html.escape(token)}</trt:ProfileToken></trt:GetStreamUri>'
-        )
-        stream = onvif_soap_request(media_url, user, password,
-                                    "http://www.onvif.org/ver10/media/wsdl/GetStreamUri", stream_body)
-        uri = next((node.text for node in stream.iter() if node.tag.endswith("Uri") and node.text), None)
-        if not uri:
-            return None
-        parsed = urllib.parse.urlsplit(uri)
-        if parsed.scheme.lower() != "rtsp" or not parsed.hostname:
-            return None
-        path = parsed.path or "/"
-        if parsed.query:
-            path += "?" + parsed.query
-        return parsed.port or 554, path
+        tokens = [node.attrib["token"] for node in profiles.iter()
+                  if node.tag.endswith("Profiles") and node.attrib.get("token")]
+        for idx, token in enumerate(tokens[:2], start=1):
+            stream_body = (
+                '<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+                'xmlns:tt="http://www.onvif.org/ver10/schema"><trt:StreamSetup>'
+                '<tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol>'
+                '</tt:Transport></trt:StreamSetup>'
+                f'<trt:ProfileToken>{html.escape(token)}</trt:ProfileToken></trt:GetStreamUri>'
+            )
+            stream = onvif_soap_request(media_url, user, password,
+                                        "http://www.onvif.org/ver10/media/wsdl/GetStreamUri", stream_body)
+            uri = next((node.text for node in stream.iter() if node.tag.endswith("Uri") and node.text), None)
+            if not uri:
+                continue
+            parsed = urllib.parse.urlsplit(uri)
+            if parsed.scheme.lower() != "rtsp" or not parsed.hostname:
+                continue
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            resolved[idx] = (parsed.port or 554, path)
+        if 1 in resolved and 2 not in resolved:
+            resolved[2] = resolved[1]
     except (urllib.error.URLError, urllib.error.HTTPError, ET.ParseError, TimeoutError, OSError):
-        return None
+        return resolved
+    return resolved
+
+
+def onvif_rtsp_connection(ip: str, user: str, password: str, stream: int = 2) -> tuple[int, str] | None:
+    """Resolve an independent camera's RTSP URI from its ONVIF media profile."""
+    profiles = onvif_rtsp_profiles(ip, user, password)
+    return profiles.get(stream) or profiles.get(1)
 
 
 def app_timezone():
@@ -1411,7 +2174,8 @@ def verify_camera_rtsp(camera: Camera) -> None:
     url = camera_rtsp_url(camera.ip, camera.port, camera.user, camera.password, camera.rtsp_path)
     try:
         result = subprocess.run(
-            [ffprobe, "-v", "error", "-rtsp_transport", "tcp", "-timeout", "5000000",
+            [ffprobe, "-v", "error", "-allowed_media_types", "video",
+             "-rtsp_transport", "tcp", "-timeout", "5000000",
              "-show_entries", "stream=codec_type", "-of", "default=noprint_wrappers=1", url],
             capture_output=True, text=True, timeout=10, check=False,
         )
@@ -1454,11 +2218,21 @@ def ensure_camera_stream(camera_id: int, stream: int = 2) -> str:
     stream_id = stream if stream in (1, 2) else 2
     profile_path = camera_rtsp_path_for_stream(camera.rtsp_path, stream_id)
     rtsp = camera_rtsp_url(camera.ip, camera.port, camera.user, camera.password, profile_path)
-    name = f"camera_{camera_id}_s_{stream_id}"
+    name = canonical_direct_stream_name(camera.ip, "1", stream_id)
     STREAM_RTSP_SOURCES[name] = rtsp.split("#")[0]
-    params = [("name", name), ("src", rtsp)]
-    if stream_id == 1:
-        params.append(("src", f"ffmpeg:{rtsp}#video=h264#timeout=15"))
+    STREAM_RTSP_SOURCES[f"camera_{camera_id}_s_{stream_id}"] = rtsp.split("#")[0]
+    STREAM_CONNECTION_INFO[name] = {
+        "mode": "direct",
+        "camera_ip": camera.ip,
+        "camera_id": camera_id,
+        "stream": stream_id,
+        "reason": "",
+    }
+    params = [
+        ("name", name),
+        ("src", rtsp),
+        ("src", f"ffmpeg:{rtsp}#video=h264#timeout=15"),
+    ]
     signature = hashlib.sha256(repr(params).encode("utf-8")).digest()
     with LIVE_STREAM_LOCK:
         if LIVE_STREAM_SIGNATURES.get(name) == signature:
@@ -1940,12 +2714,12 @@ def get_rtsp_url_for_stream(stream_name: str) -> str | None:
             dvr_id, ch, stream_id = int(m_nvr.group(1)), int(m_nvr.group(2)), int(m_nvr.group(3))
             cam_cfg = get_nvr_channel_camera_config(dvr_id, ch)
             if cam_cfg and cam_cfg.get("enabled", True) and cam_cfg.get("ip"):
-                cam_ip = cam_cfg["ip"]
-                cam_user = urllib.parse.quote(cam_cfg.get("user") or "", safe="")
-                cam_pass = urllib.parse.quote(cam_cfg.get("password") or "", safe="")
-                cam_cred = f"{cam_user}:{cam_pass}@" if cam_user or cam_pass else ""
-                remote_id = cam_cfg.get("remoteid") or "1"
-                clean_url = f"rtsp://{cam_cred}{cam_ip}:554/mode=real&idc={remote_id}&ids={stream_id}"
+                candidates = _candidate_direct_rtsp_paths(cam_cfg, stream_id)
+                rtsp_port, chosen_path = candidates[0]
+                clean_url = camera_rtsp_url(
+                    cam_cfg["ip"], rtsp_port, cam_cfg.get("user") or "",
+                    cam_cfg.get("password") or "", chosen_path
+                ).split("#")[0]
                 STREAM_RTSP_SOURCES[stream_name] = clean_url
                 return clean_url
 
@@ -1956,8 +2730,8 @@ def get_rtsp_url_for_stream(stream_name: str) -> str | None:
                 conn.close()
             if row:
                 ip, port, user, password = row
-                clean_url = nvr_rtsp_url(ip, user, password, ch, stream_id,
-                                         is_hikvision_nvr(ip, user, password)).split("#")[0]
+                hikvision = False if port == 34567 else is_hikvision_nvr(ip, user, password)
+                clean_url = nvr_rtsp_url(ip, user, password, ch, stream_id, hikvision).split("#")[0]
                 STREAM_RTSP_SOURCES[stream_name] = clean_url
                 return clean_url
     except Exception:
@@ -1966,7 +2740,12 @@ def get_rtsp_url_for_stream(stream_name: str) -> str | None:
 
 
 def stream_needs_color_normalization(stream_name: str) -> bool:
-    """Detect broken H.264/HEVC VUI colour metadata (e.g. GBR matrix on YUV streams) once per active stream."""
+    """Detect broken H.264/HEVC VUI colour metadata (e.g. GBR matrix on YUV streams) once per active stream.
+
+    Probes through the local go2rtc RTSP multiplexer first so ffprobe reuses
+    go2rtc's single upstream RTSP session instead of opening a second competing
+    connection directly to the camera.
+    """
     cached = STREAM_COLOR_NORMALIZATION.get(stream_name)
     if cached is not None:
         return cached
@@ -1975,11 +2754,10 @@ def stream_needs_color_normalization(stream_name: str) -> bool:
     if not ffprobe:
         return False
 
-    candidate_sources = []
+    candidate_sources = [f"{GO2RTC_RTSP}/{urllib.parse.quote(stream_name)}"]
     direct = get_rtsp_url_for_stream(stream_name)
-    if direct:
+    if direct and direct not in candidate_sources:
         candidate_sources.append(direct)
-    candidate_sources.append(f"{GO2RTC_RTSP}/{urllib.parse.quote(stream_name)}")
 
     normalize = False
     probed_successfully = False
@@ -1988,12 +2766,14 @@ def stream_needs_color_normalization(stream_name: str) -> bool:
         try:
             probe = subprocess.run(
                 [
-                    ffprobe, "-v", "error", "-rtsp_transport", "tcp", "-timeout", "5000000",
+                    ffprobe, "-v", "error", "-allowed_media_types", "video",
+                    "-rtsp_transport", "tcp", "-timeout", "4000000",
+                    "-analyzeduration", "1000000", "-probesize", "1000000",
                     "-read_intervals", "%+#1",
                     "-show_entries", "stream=color_space,color_transfer,color_primaries:frame=color_space,color_transfer,color_primaries",
                     "-of", "default=noprint_wrappers=1", source,
                 ],
-                capture_output=True, text=True, timeout=8, check=False,
+                capture_output=True, text=True, timeout=6, check=False,
             )
             lines = [line.strip() for line in probe.stdout.splitlines() if "=" in line]
             if lines:
@@ -2083,6 +2863,14 @@ def get_dvrs():
     c = conn.cursor()
     c.execute("SELECT id, name, ip, port FROM dvrs")
     dvr_rows = c.fetchall()
+    cam_ip_map: dict[tuple[int, int], str] = {}
+    try:
+        for did, ch_num, cam_ip in c.execute(
+            "SELECT dvr_id, channel_number, cam_ip FROM nvr_channel_cameras WHERE enabled = 1 AND cam_ip != ''"
+        ).fetchall():
+            cam_ip_map[(int(did), int(ch_num))] = cam_ip
+    except sqlite3.Error:
+        pass
 
     result = []
     for r in dvr_rows:
@@ -2091,7 +2879,14 @@ def get_dvrs():
             "SELECT channel_number, name FROM channels WHERE dvr_id = ? ORDER BY channel_number ASC",
             (dvr_id,)
         )
-        channels = [{"channel_number": ch[0], "name": ch[1]} for ch in c.fetchall()]
+        channels = [
+            {
+                "channel_number": ch[0],
+                "name": ch[1],
+                "camera_ip": cam_ip_map.get((dvr_id, ch[0]), ""),
+            }
+            for ch in c.fetchall()
+        ]
         result.append({
             "id": dvr_id,
             "name": r[1],
@@ -2119,24 +2914,34 @@ def get_dvr_channels(dvr_id: int):
 
 @app.get("/api/dvrs/status")
 def get_dvr_channel_status():
-    """Return the current NVR-reported state; it is never persisted."""
+    """Return the current NVR-reported state in parallel; never blocks sequentially on offline NVRs."""
     conn = sqlite3.connect("data/dvrs.db")
     try:
         rows = conn.execute("SELECT id, ip, port, user, password FROM dvrs").fetchall()
     finally:
         conn.close()
 
-    result: dict[str, dict[str, bool]] = {}
-    for dvr_id, ip, port, user, password in rows:
+    def _probe_status(item: tuple) -> tuple[str, dict[str, bool] | None]:
+        dvr_id, ip, port, user, password = item
         if port == 8000 and is_hikvision_nvr(ip, user, password):
-            # Hikvision does not understand the legacy TDK status command.
-            # Skipping it prevents one slow timeout for every UI refresh.
-            continue
-        statuses = fetch_tdkcgi_channel_status(
-            NVR(name="", ip=ip, port=port, user=user, password=password)
-        )
-        if statuses is not None:
-            result[str(dvr_id)] = {str(channel): online for channel, online in statuses.items()}
+            return str(dvr_id), None
+        root = tdk_send_command(ip, user, password, "get.channelmanagement.status", timeout=3.5)
+        if root is None:
+            return str(dvr_id), None
+        states: dict[str, bool] = {}
+        for channel in root.findall(".//channel"):
+            channel_id = channel.findtext("id")
+            connection = (channel.findtext(".//connection") or "").strip().lower()
+            if channel_id and channel_id.isdigit():
+                states[str(int(channel_id))] = connection == "connected"
+        return str(dvr_id), states
+
+    result: dict[str, dict[str, bool]] = {}
+    if rows:
+        with ThreadPoolExecutor(max_workers=min(8, len(rows))) as pool:
+            for dvr_key, statuses in pool.map(_probe_status, rows):
+                if statuses is not None:
+                    result[dvr_key] = statuses
     return {"channels": result}
 
 
@@ -2149,7 +2954,7 @@ def test_dvr_connection(nvr: NVR):
 @app.post("/api/dvrs")
 def add_dvr(nvr: NVR):
     channels = fetch_nvr_channels(nvr)
-    vendor = nvr.vendor or ("Hikvision" if is_hikvision_nvr(nvr.ip, nvr.user, nvr.password) else None)
+    vendor = nvr.vendor or ("Hikvision" if (nvr.port != 34567 and is_hikvision_nvr(nvr.ip, nvr.user, nvr.password)) else None)
 
     conn = sqlite3.connect('data/dvrs.db')
     c = conn.cursor()
@@ -2167,6 +2972,7 @@ def add_dvr(nvr: NVR):
 
     conn.commit()
     conn.close()
+    Thread(target=get_nvr_channel_camera_config, args=(dvr_id, 1), daemon=True).start()
     return {"status": "success", "dvr_id": dvr_id, "channels_count": len(channels)}
 
 
@@ -2883,7 +3689,7 @@ def update_dvr(dvr_id: int, update: NVRUpdate):
         nvr = NVR(name=update.name, ip=update.ip, port=update.port, user=update.user,
                   password=update.password or current[0])
         channels = fetch_nvr_channels(nvr)
-        vendor = update.vendor or ("Hikvision" if is_hikvision_nvr(nvr.ip, nvr.user, nvr.password) else None)
+        vendor = update.vendor or ("Hikvision" if (nvr.port != 34567 and is_hikvision_nvr(nvr.ip, nvr.user, nvr.password)) else None)
         conn.execute("UPDATE dvrs SET name = ?, ip = ?, port = ?, user = ?, password = ?, vendor = ? WHERE id = ?",
                      (nvr.name, nvr.ip, nvr.port, nvr.user, nvr.password, vendor, dvr_id))
         conn.execute("DELETE FROM channels WHERE dvr_id = ?", (dvr_id,))
@@ -2892,6 +3698,8 @@ def update_dvr(dvr_id: int, update: NVRUpdate):
         conn.commit()
     finally:
         conn.close()
+    invalidate_nvr_channel_streams(dvr_id)
+    Thread(target=get_nvr_channel_camera_config, args=(dvr_id, 1), daemon=True).start()
     return {"status": "success", "channels_count": len(channels)}
 
 
@@ -2951,6 +3759,7 @@ def delete_dvr(dvr_id: int):
             raise HTTPException(status_code=404, detail="Nie znaleziono rejestratora.")
         conn.execute("DELETE FROM device_category_items WHERE device_type = 'nvr' AND device_id = ?", (dvr_id,))
         conn.execute("DELETE FROM nvr_channel_credentials WHERE dvr_id = ?", (dvr_id,))
+        conn.execute("DELETE FROM nvr_channel_cameras WHERE dvr_id = ?", (dvr_id,))
         conn.execute("DELETE FROM channels WHERE dvr_id = ?", (dvr_id,))
         conn.execute("DELETE FROM dvrs WHERE id = ?", (dvr_id,))
         conn.commit()
@@ -3924,11 +4733,16 @@ def get_cache_info():
                         file_count += 1
                     except OSError:
                         pass
+    total_mb = round(total_bytes / (1024 * 1024), 1)
+    total_gb = round(total_bytes / (1024 * 1024 * 1024), 2)
     return {
         "total_bytes": total_bytes,
-        "total_mb": round(total_bytes / (1024 * 1024), 1),
-        "total_gb": round(total_bytes / (1024 * 1024 * 1024), 2),
-        "file_count": file_count
+        "total_mb": total_mb,
+        "total_gb": total_gb,
+        "file_count": file_count,
+        "cache_size_mb": total_mb,
+        "cache_size_gb": total_gb,
+        "items_count": file_count,
     }
 
 
@@ -3956,6 +4770,11 @@ def clean_cache():
         active_paths = [r[0] for r in conn.execute("SELECT result_path FROM download_jobs WHERE status = 'processing'").fetchall() if r[0]]
     finally:
         conn.close()
+    with download_jobs.active_trackers_guard:
+        for tracker in download_jobs.active_trackers.values():
+            work_dir = getattr(tracker, "work_dir", None)
+            if work_dir:
+                active_paths.append(str(work_dir))
 
     jobs_dir = Path("data/archive-jobs")
     if jobs_dir.exists():
@@ -4283,6 +5102,69 @@ def update_device_category_assignments(data: DeviceAssignments):
     return {"status": "success"}
 
 
+def _append_local_ice_candidates(answer_sdp: str, request: Request) -> str:
+    ufrag_match = re.search(r"a=ice-ufrag:([^\r\n]+)", answer_sdp)
+    ufrag_part = f" ufrag {ufrag_match.group(1)}" if ufrag_match else ""
+    host_ip = getattr(getattr(request, "url", None), "hostname", None) or "127.0.0.1"
+    if host_ip == "localhost":
+        host_ip = "127.0.0.1"
+    else:
+        try:
+            ipaddress.ip_address(host_ip)
+        except ValueError:
+            try:
+                host_ip = socket.gethostbyname(host_ip)
+            except OSError:
+                pass
+    local_candidates = (
+        f"a=candidate:1001 1 udp 2130706431 {host_ip} 8555 typ host{ufrag_part}\r\n"
+        f"a=candidate:1002 1 tcp 2105524479 {host_ip} 8555 typ host tcptype passive{ufrag_part}\r\n"
+    )
+    return answer_sdp.rstrip("\r\n") + "\r\n" + local_candidates
+
+
+@app.get("/api/live/stream-info")
+def get_live_stream_info(dvr_id: int | None = None, channel: int = 1,
+                         camera_id: int | None = None, stream: int = 2):
+    """Return sanitized routing metadata (direct camera IP vs NVR relay) for a live tile."""
+    if camera_id is not None:
+        stream_name = ensure_camera_stream(camera_id, stream)
+    elif dvr_id is not None:
+        stream_name = ensure_go2rtc_stream(dvr_id, channel, stream)
+    else:
+        raise HTTPException(status_code=422, detail="Wskaż kamerę lub kanał rejestratora.")
+    info = STREAM_CONNECTION_INFO.get(stream_name) or {}
+    return {
+        "stream_name": stream_name,
+        "source_mode": info.get("mode", "direct" if camera_id is not None else "nvr_relay"),
+        "camera_ip": info.get("camera_ip") or "",
+        "source_reason": info.get("reason") or "",
+    }
+
+
+@app.get("/api/live/streams-status")
+def get_all_live_streams_status():
+    """Diagnostic summary of registered live streams without exposing credentials."""
+    items = []
+    for name, info in sorted(STREAM_CONNECTION_INFO.items()):
+        items.append({
+            "stream_name": name,
+            "source_mode": info.get("mode", "unknown"),
+            "camera_ip": info.get("camera_ip") or "",
+            "dvr_id": info.get("dvr_id"),
+            "channel": info.get("channel"),
+            "camera_id": info.get("camera_id"),
+            "stream": info.get("stream"),
+            "reason": info.get("reason") or "",
+        })
+    return {
+        "total": len(items),
+        "direct_count": sum(1 for x in items if x["source_mode"] == "direct"),
+        "nvr_relay_count": sum(1 for x in items if x["source_mode"] == "nvr_relay"),
+        "streams": items,
+    }
+
+
 @app.post("/api/webrtc")
 def start_webrtc_session(offer: WebRTCOffer, request: Request):
     """Rejestruje strumień RTSP (#media=video) w go2rtc i zwraca SDP Answer z lokalnym kandydatem ICE."""
@@ -4303,20 +5185,15 @@ def start_webrtc_session(offer: WebRTCOffer, request: Request):
         with urllib.request.urlopen(w_req, timeout=30.0 if offer.stream == 1 else 15.0) as w_resp:
             answer_sdp = w_resp.read().decode("utf-8")
 
-        ufrag_match = re.search(r"a=ice-ufrag:([^\r\n]+)", answer_sdp)
-        ufrag_part = f" ufrag {ufrag_match.group(1)}" if ufrag_match else ""
-
-        host_ip = request.url.hostname or "127.0.0.1"
-        if host_ip == "localhost":
-            host_ip = "127.0.0.1"
-
-        local_candidates = (
-            f"a=candidate:1001 1 udp 2130706431 {host_ip} 8555 typ host{ufrag_part}\r\n"
-            f"a=candidate:1002 1 tcp 2105524479 {host_ip} 8555 typ host tcptype passive{ufrag_part}\r\n"
-        )
-        answer_sdp = answer_sdp.rstrip("\r\n") + "\r\n" + local_candidates
-
-        return {"type": "answer", "sdp": answer_sdp}
+        answer_sdp = _append_local_ice_candidates(answer_sdp, request)
+        info = STREAM_CONNECTION_INFO.get(stream_name) or {}
+        return {
+            "type": "answer",
+            "sdp": answer_sdp,
+            "source_mode": info.get("mode", "nvr_relay"),
+            "camera_ip": info.get("camera_ip") or "",
+            "source_reason": info.get("reason") or "",
+        }
     except HTTPException:
         raise
     except urllib.error.HTTPError as e:
@@ -4341,9 +5218,15 @@ def start_camera_webrtc_session(camera_id: int, offer: WebRTCOffer, request: Req
             headers={"Content-Type": "application/sdp"}, method="POST")
         with urllib.request.urlopen(w_req, timeout=20.0) as response:
             answer_sdp = response.read().decode("utf-8")
-        host_ip = request.url.hostname or "127.0.0.1"
-        if host_ip == "localhost": host_ip = "127.0.0.1"
-        return {"type": "answer", "sdp": answer_sdp.rstrip("\r\n") + f"\r\na=candidate:1001 1 udp 2130706431 {host_ip} 8555 typ host\r\n"}
+        answer_sdp = _append_local_ice_candidates(answer_sdp, request)
+        info = STREAM_CONNECTION_INFO.get(stream_name) or {}
+        return {
+            "type": "answer",
+            "sdp": answer_sdp,
+            "source_mode": info.get("mode", "direct"),
+            "camera_ip": info.get("camera_ip") or "",
+            "source_reason": "",
+        }
     except HTTPException:
         raise
     except Exception as exc:
@@ -4363,7 +5246,13 @@ def proxy_mp4_stream(dvr_id: int, channel: int, stream: int = 2):
         proxy = open_mp4_proxy(binary, source, needs_norm)
     except OSError as exc:
         raise HTTPException(status_code=502, detail="Nie udało się odebrać obrazu z przekaźnika.") from exc
-    return StreamingResponse(proxy.chunks(), media_type="video/mp4",
+    info = STREAM_CONNECTION_INFO.get(stream_name) or {}
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Stream-Mode": info.get("mode", "nvr_relay"),
+        "X-Camera-IP": info.get("camera_ip") or "",
+    }
+    return StreamingResponse(proxy.chunks(), media_type="video/mp4", headers=headers,
                              background=BackgroundTask(proxy.close))
 
 
@@ -4379,7 +5268,14 @@ def proxy_camera_mp4_stream(camera_id: int, stream: int = 2):
         proxy = open_mp4_proxy(binary, source, needs_norm)
     except OSError as exc:
         raise HTTPException(status_code=502, detail="Nie udało się odebrać obrazu z przekaźnika.") from exc
-    return StreamingResponse(proxy.chunks(), media_type="video/mp4", background=BackgroundTask(proxy.close))
+    info = STREAM_CONNECTION_INFO.get(stream_name) or {}
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Stream-Mode": info.get("mode", "direct"),
+        "X-Camera-IP": info.get("camera_ip") or "",
+    }
+    return StreamingResponse(proxy.chunks(), media_type="video/mp4", headers=headers,
+                             background=BackgroundTask(proxy.close))
 
 
 def get_recording_dvr(dvr_id: int) -> tuple[str, str, int, str, str]:
@@ -4587,6 +5483,551 @@ class DownloadJobRequest(BaseModel):
     anonymize: bool = False
 
 
+def estimate_requested_clip_seconds(filename: str | None, start_time: str | None, end_time: str | None) -> float:
+    """Estimate requested clip length in seconds without touching the NVR."""
+    if filename and not filename.startswith("hikvision:"):
+        try:
+            rec = Recording.parse(filename)
+            span = (rec.end - rec.start).total_seconds()
+            if span > 0:
+                return float(span)
+        except ArchiveError:
+            pass
+    try:
+        start_dt = datetime.strptime(start_time or "00:00:00", "%H:%M:%S")
+        end_dt = datetime.strptime(end_time or "23:59:59", "%H:%M:%S")
+        if end_dt > start_dt:
+            return max(1.0, float((end_dt - start_dt).total_seconds()))
+    except ValueError:
+        pass
+    return 60.0
+
+
+def estimate_quvii_selection_bytes(selections, available_files: list[dict] | None = None) -> int:
+    """Estimate total NVR transfer bytes proportionally from QUVII archive file metadata."""
+    size_by_name = {
+        item["filename"]: int(item.get("size_kb") or 0) * 1024
+        for item in (available_files or [])
+        if item.get("filename") and int(item.get("size_kb") or 0) > 0
+    }
+    total_bytes = 0
+    for recording, left, right in selections:
+        file_bytes = size_by_name.get(recording.raw_filename, 0)
+        if file_bytes <= 0:
+            parts = recording.raw_filename.split("_")
+            if len(parts) > 9 and parts[9].isdigit():
+                file_bytes = int(parts[9]) * 1024
+        if file_bytes <= 0:
+            continue
+        rec_dur = max(1.0, (recording.end - recording.start).total_seconds())
+        span_dur = max(0.0, (right - left).total_seconds())
+        total_bytes += int(file_bytes * min(1.0, span_dur / rec_dur))
+    return max(0, total_bytes)
+
+
+def default_anonymize_rate_per_clip_second() -> float:
+    workers = max(1, anonymize_worker_count())
+    return max(0.85, 3.2 / max(1.0, workers / 2.0))
+
+
+def load_historical_job_rates(conn: sqlite3.Connection, dvr_id: int | None = None) -> dict[str, float]:
+    """Load empirically measured per-clip-second rates strictly separated by anonymization mode."""
+    dl_rate = None
+    if dvr_id is not None:
+        row = conn.execute(
+            """SELECT SUM(download_seconds), SUM(clip_duration_seconds)
+               FROM download_jobs
+               WHERE status = 'ready' AND dvr_id = ? AND download_seconds > 0 AND clip_duration_seconds >= 5""",
+            (dvr_id,),
+        ).fetchone()
+        if row and row[0] and row[1] and row[1] >= 10:
+            dl_rate = float(row[0]) / float(row[1])
+    if dl_rate is None:
+        row = conn.execute(
+            """SELECT SUM(download_seconds), SUM(clip_duration_seconds)
+               FROM download_jobs
+               WHERE status = 'ready' AND download_seconds > 0 AND clip_duration_seconds >= 5"""
+        ).fetchone()
+        if row and row[0] and row[1] and row[1] >= 10:
+            dl_rate = float(row[0]) / float(row[1])
+    if dl_rate is None:
+        legacy_dl = conn.execute(
+            """SELECT filename, start_time, end_time, duration_seconds
+               FROM download_jobs
+               WHERE status = 'ready' AND anonymized = 0 AND quality = 'original' AND fps = 'original'
+                 AND duration_seconds > 0
+               ORDER BY finished_at DESC LIMIT 25"""
+        ).fetchall()
+        sum_dur = sum_clip = 0.0
+        for fname, st, et, dur in legacy_dl:
+            clip_s = estimate_requested_clip_seconds(fname, st, et)
+            if 5.0 <= clip_s <= 14400.0:
+                sum_dur += float(dur) * 0.94
+                sum_clip += clip_s
+        if sum_clip >= 10.0:
+            dl_rate = sum_dur / sum_clip
+    dl_sec_per_clip_sec = min(4.0, max(0.015, dl_rate if dl_rate is not None else 0.18))
+
+    copy_row = conn.execute(
+        """SELECT SUM(process_seconds), SUM(clip_duration_seconds)
+           FROM download_jobs
+           WHERE status = 'ready' AND anonymized = 0 AND quality = 'original' AND fps = 'original'
+             AND process_seconds > 0 AND clip_duration_seconds >= 5"""
+    ).fetchone()
+    if copy_row and copy_row[0] and copy_row[1] and copy_row[1] >= 10:
+        copy_rate = min(0.25, max(0.004, float(copy_row[0]) / float(copy_row[1])))
+    else:
+        copy_rate = 0.02
+
+    reenc_row = conn.execute(
+        """SELECT SUM(process_seconds), SUM(clip_duration_seconds)
+           FROM download_jobs
+           WHERE status = 'ready' AND anonymized = 0 AND (quality != 'original' OR fps != 'original')
+             AND process_seconds > 0 AND clip_duration_seconds >= 5"""
+    ).fetchone()
+    if reenc_row and reenc_row[0] and reenc_row[1] and reenc_row[1] >= 10:
+        reenc_rate = min(2.5, max(0.025, float(reenc_row[0]) / float(reenc_row[1])))
+    else:
+        reenc_rate = 0.22
+
+    anon_row = conn.execute(
+        """SELECT SUM(process_seconds), SUM(clip_duration_seconds)
+           FROM download_jobs
+           WHERE status = 'ready' AND anonymized = 1 AND process_seconds > 0 AND clip_duration_seconds >= 5"""
+    ).fetchone()
+    anon_rate = None
+    if anon_row and anon_row[0] and anon_row[1] and anon_row[1] >= 10:
+        anon_rate = float(anon_row[0]) / float(anon_row[1])
+    if anon_rate is None:
+        legacy_anon = conn.execute(
+            """SELECT filename, start_time, end_time, duration_seconds
+               FROM download_jobs
+               WHERE status = 'ready' AND anonymized = 1 AND duration_seconds > 0
+               ORDER BY finished_at DESC LIMIT 25"""
+        ).fetchall()
+        sum_proc = sum_clip = 0.0
+        for fname, st, et, dur in legacy_anon:
+            clip_s = estimate_requested_clip_seconds(fname, st, et)
+            if 5.0 <= clip_s <= 14400.0:
+                est_dl = clip_s * dl_sec_per_clip_sec
+                sum_proc += max(float(dur) * 0.45, float(dur) - est_dl)
+                sum_clip += clip_s
+        if sum_clip >= 10.0:
+            anon_rate = sum_proc / sum_clip
+    anon_proc_sec_per_clip_sec = min(
+        15.0,
+        max(0.25, anon_rate if anon_rate is not None else default_anonymize_rate_per_clip_second()),
+    )
+
+    return {
+        "dl_sec_per_clip_sec": dl_sec_per_clip_sec,
+        "copy_enc_sec_per_clip_sec": copy_rate,
+        "reencode_sec_per_clip_sec": reenc_rate,
+        "anon_proc_sec_per_clip_sec": anon_proc_sec_per_clip_sec,
+    }
+
+
+def estimate_job_stage_durations(clip_seconds: float, anonymized: bool, quality: str,
+                                 fps_choice: str, rates: dict[str, float]) -> dict[str, float]:
+    """Predict stage durations in seconds. When anonymized=False, anonymization is strictly 0.0."""
+    clip_sec = max(1.0, float(clip_seconds or 60.0))
+    fps_norm = fps_choice or "original"
+    dl_est = max(0.8, clip_sec * rates["dl_sec_per_clip_sec"])
+    if not anonymized:
+        is_copy = (quality == "original" and fps_norm == "original")
+        enc_rate = rates["copy_enc_sec_per_clip_sec"] if is_copy else rates["reencode_sec_per_clip_sec"]
+        enc_est = max(0.4, (0.4 if is_copy else 0.7) + clip_sec * enc_rate)
+        return {
+            "download": dl_est,
+            "prep": 0.0,
+            "anonymize": 0.0,
+            "encode": enc_est,
+            "total": dl_est + enc_est,
+        }
+
+    prep_is_copy = (fps_norm == "original")
+    prep_est = max(0.4, 0.4 + clip_sec * (rates["copy_enc_sec_per_clip_sec"] if prep_is_copy else rates["reencode_sec_per_clip_sec"]))
+    final_is_copy = (quality == "original")
+    enc_est = max(0.4, 0.4 + clip_sec * (rates["copy_enc_sec_per_clip_sec"] if final_is_copy else rates["reencode_sec_per_clip_sec"]))
+    proc_total = max(prep_est + enc_est + 1.0, clip_sec * rates["anon_proc_sec_per_clip_sec"])
+    anon_est = max(1.0, proc_total - prep_est - enc_est)
+    return {
+        "download": dl_est,
+        "prep": prep_est,
+        "anonymize": anon_est,
+        "encode": enc_est,
+        "total": dl_est + prep_est + anon_est + enc_est,
+    }
+
+
+class DownloadProgressTracker:
+    """Continuous speed- and stage-aware progress & ETA calculator for a single download job."""
+
+    def __init__(self, job_id: str, clip_seconds: float, anonymized: bool, quality: str,
+                 fps_choice: str, rates: dict[str, float], expected_bytes: int = 0,
+                 persist_callback=None):
+        self.job_id = job_id
+        self.anonymized = bool(anonymized)
+        self.quality = quality or "original"
+        self.fps_choice = fps_choice or "original"
+        self.rates = dict(rates)
+        self._persist_callback = persist_callback
+        self._lock = Lock()
+
+        self.clip_duration_seconds = max(1.0, float(clip_seconds or 60.0))
+        self._initial_expected_bytes = max(0, int(expected_bytes or 0))
+        self.expected_bytes = self._initial_expected_bytes
+        self.downloaded_bytes = 0
+        self.speed_bps = 0.0
+
+        self.download_seconds = 0.0
+        self.process_seconds = 0.0
+
+        now_mono = time_module.monotonic()
+        self._phase_started_at = now_mono
+        self._dl_started_at: float | None = None
+        self._proc_started_at: float | None = None
+        self._last_persist_at = 0.0
+        self._dl_samples: deque[tuple[float, int]] = deque()
+        self._stage_samples: deque[tuple[float, float]] = deque()
+
+        self._recompute_estimates_locked()
+        self.phase = "download"
+        self.stage = "Łączenie z rejestratorem"
+        self.progress = 0.0
+        self.download_eta_seconds = self.dl_est
+        self.anonymize_eta_seconds = self.anon_est if self.anonymized else 0.0
+        self.encode_eta_seconds = (self.prep_est + self.enc_est) if self.anonymized else self.enc_est
+        self.eta_seconds = self.download_eta_seconds + self.anonymize_eta_seconds + self.encode_eta_seconds
+        self.updated_at = time_module.time()
+
+    def _recompute_estimates_locked(self):
+        ests = estimate_job_stage_durations(
+            self.clip_duration_seconds, self.anonymized, self.quality, self.fps_choice, self.rates
+        )
+        self.dl_est = ests["download"]
+        self.prep_est = ests["prep"]
+        self.anon_est = ests["anonymize"] if self.anonymized else 0.0
+        self.enc_est = ests["encode"]
+
+        if not self.anonymized:
+            if self.quality == "original" and self.fps_choice == "original":
+                self._spans = {"download": (0.0, 94.0), "encode": (94.0, 99.5)}
+            else:
+                dl_share = min(0.85, max(0.35, self.dl_est / max(0.1, self.dl_est + self.enc_est)))
+                split = round(99.5 * dl_share, 1)
+                self._spans = {"download": (0.0, split), "encode": (split, 99.5)}
+        else:
+            total = max(0.1, self.dl_est + self.prep_est + self.anon_est + self.enc_est)
+            dl_share = min(0.48, max(0.10, self.dl_est / total))
+            prep_share = min(0.10, max(0.025, self.prep_est / total))
+            enc_share = min(0.12, max(0.025, self.enc_est / total))
+            anon_share = max(0.30, 1.0 - dl_share - prep_share - enc_share)
+            norm = dl_share + prep_share + anon_share + enc_share
+            p1 = round(99.5 * (dl_share / norm), 1)
+            p2 = round(99.5 * ((dl_share + prep_share) / norm), 1)
+            p3 = round(99.5 * ((dl_share + prep_share + anon_share) / norm), 1)
+            self._spans = {
+                "download": (0.0, p1),
+                "prep": (p1, p2),
+                "anonymize": (p2, p3),
+                "encode": (p3, 99.5),
+            }
+
+    def configure_clip(self, clip_seconds: float, expected_bytes: int = 0):
+        with self._lock:
+            if clip_seconds and clip_seconds > 0:
+                self.clip_duration_seconds = max(1.0, float(clip_seconds))
+            if expected_bytes and expected_bytes > 0:
+                self._initial_expected_bytes = int(expected_bytes)
+                self.expected_bytes = int(expected_bytes)
+            self._recompute_estimates_locked()
+            if self.phase == "download" and self.downloaded_bytes == 0:
+                self.download_eta_seconds = self.dl_est
+                self.anonymize_eta_seconds = self.anon_est if self.anonymized else 0.0
+                self.encode_eta_seconds = (self.prep_est + self.enc_est) if self.anonymized else self.enc_est
+                self.eta_seconds = self.download_eta_seconds + self.anonymize_eta_seconds + self.encode_eta_seconds
+                self.updated_at = time_module.time()
+
+    def _maybe_persist(self, stage: str, progress: float, force: bool = False):
+        if not self._persist_callback:
+            return
+        now_mono = time_module.monotonic()
+        if force or (now_mono - self._last_persist_at) >= 0.45:
+            self._last_persist_at = now_mono
+            self._persist_callback(stage, round(max(0.0, min(99.5, progress)), 1))
+
+    def start_download(self):
+        now_mono = time_module.monotonic()
+        with self._lock:
+            self.phase = "download"
+            self.stage = "Pobieranie materiału z rejestratora"
+            self._dl_started_at = now_mono
+            self._phase_started_at = now_mono
+            self._dl_samples.clear()
+            self._dl_samples.append((now_mono, 0))
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog, force=True)
+
+    def on_download_progress(self, fraction: float | None, downloaded_bytes: int,
+                             expected_bytes_hint: int = 0, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self._dl_started_at is None:
+                self._dl_started_at = now_m
+                self._dl_samples.append((now_m, 0))
+            self.phase = "download"
+            self.stage = "Pobieranie materiału z rejestratora"
+            self.downloaded_bytes = max(0, int(downloaded_bytes))
+            if expected_bytes_hint and expected_bytes_hint > 0:
+                if self._initial_expected_bytes <= 0:
+                    self._initial_expected_bytes = int(expected_bytes_hint)
+                self.expected_bytes = max(self.downloaded_bytes, int(expected_bytes_hint))
+
+            self._dl_samples.append((now_m, self.downloaded_bytes))
+            while len(self._dl_samples) > 2 and (now_m - self._dl_samples[0][0]) > 4.0:
+                self._dl_samples.popleft()
+
+            elapsed_dl = max(0.001, now_m - self._dl_started_at)
+            avg_bps = (self.downloaded_bytes / elapsed_dl) if elapsed_dl >= 0.08 else 0.0
+            win_dt = now_m - self._dl_samples[0][0]
+            win_db = self.downloaded_bytes - self._dl_samples[0][1]
+            win_bps = (win_db / win_dt) if win_dt >= 0.20 and win_db >= 0 else avg_bps
+            self.speed_bps = (0.70 * win_bps + 0.30 * avg_bps) if avg_bps > 0 else 0.0
+
+            if fraction is not None:
+                eff_fraction = min(1.0, max(0.0, float(fraction)))
+                if eff_fraction >= 0.04 and self.downloaded_bytes > 0:
+                    projected = int(self.downloaded_bytes / eff_fraction)
+                    if self._initial_expected_bytes > 0:
+                        blend = min(1.0, eff_fraction / 0.15)
+                        self.expected_bytes = max(
+                            self.downloaded_bytes,
+                            int((1.0 - blend) * self._initial_expected_bytes + blend * projected),
+                        )
+                    else:
+                        self.expected_bytes = max(self.downloaded_bytes, projected)
+            else:
+                if self.expected_bytes <= 0:
+                    self.expected_bytes = max(int(self.clip_duration_seconds * 380_000), self.downloaded_bytes)
+                if self.downloaded_bytes >= int(self.expected_bytes * 0.92):
+                    self.expected_bytes = int(self.downloaded_bytes * 1.12)
+                eff_fraction = min(0.98, self.downloaded_bytes / max(1, self.expected_bytes))
+
+            if eff_fraction >= 1.0:
+                rem_dl = 0.0
+            elif self.speed_bps > 1024 and self.expected_bytes > self.downloaded_bytes and (elapsed_dl >= 0.25 or eff_fraction >= 0.02):
+                raw_dl_eta = max(0.0, (self.expected_bytes - self.downloaded_bytes) / self.speed_bps)
+                if elapsed_dl < 1.0:
+                    blend = min(1.0, elapsed_dl / 1.0)
+                    fallback_dl = max(0.5, self.dl_est - elapsed_dl)
+                    rem_dl = (1.0 - blend) * fallback_dl + blend * raw_dl_eta
+                else:
+                    rem_dl = raw_dl_eta
+            elif eff_fraction >= 0.02 and elapsed_dl >= 0.25:
+                rate = eff_fraction / elapsed_dl
+                rem_dl = max(0.0, (1.0 - eff_fraction) / rate)
+            else:
+                rem_dl = max(0.5, self.dl_est - elapsed_dl)
+
+            span_start, span_end = self._spans["download"]
+            target_prog = span_start + (span_end - span_start) * eff_fraction
+            self.progress = max(self.progress, round(min(span_end, target_prog), 1))
+            self.download_eta_seconds = max(0.0, rem_dl)
+            if self.anonymized:
+                self.anonymize_eta_seconds = self.anon_est
+                self.encode_eta_seconds = self.prep_est + self.enc_est
+            else:
+                self.anonymize_eta_seconds = 0.0
+                self.encode_eta_seconds = self.enc_est
+            self.eta_seconds = self.download_eta_seconds + self.anonymize_eta_seconds + self.encode_eta_seconds
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog)
+
+    def finish_download(self, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self._dl_started_at is not None:
+                self.download_seconds = max(0.01, now_m - self._dl_started_at)
+            if self._proc_started_at is None:
+                self._proc_started_at = now_m
+            if self.downloaded_bytes > 0:
+                self.expected_bytes = self.downloaded_bytes
+            self.speed_bps = 0.0
+            self.download_eta_seconds = 0.0
+            _, span_end = self._spans["download"]
+            self.progress = max(self.progress, round(span_end, 1))
+            self.updated_at = time_module.time()
+
+    def _begin_stage_locked(self, phase: str, stage_label: str, now_m: float):
+        if self._proc_started_at is None:
+            self._proc_started_at = now_m
+        self.phase = phase
+        self.stage = stage_label
+        self.speed_bps = 0.0
+        self.download_eta_seconds = 0.0
+        self._phase_started_at = now_m
+        self._stage_samples.clear()
+        self._stage_samples.append((now_m, 0.0))
+        span_start, _ = self._spans[phase]
+        self.progress = max(self.progress, round(span_start, 1))
+
+    def _remaining_from_fraction_locked(self, frac: float, est_duration: float, now_m: float,
+                                        window_sec: float = 6.0) -> float:
+        f = min(1.0, max(0.0, frac))
+        if f >= 1.0:
+            return 0.0
+        self._stage_samples.append((now_m, f))
+        while len(self._stage_samples) > 2 and (now_m - self._stage_samples[0][0]) > window_sec:
+            self._stage_samples.popleft()
+        elapsed = max(0.001, now_m - self._phase_started_at)
+        if f >= 0.02 and elapsed >= 0.25:
+            avg_rate = f / elapsed
+            win_dt = now_m - self._stage_samples[0][0]
+            win_df = f - self._stage_samples[0][1]
+            win_rate = (win_df / win_dt) if win_dt >= 0.30 and win_df > 0 else avg_rate
+            live_rate = 0.65 * win_rate + 0.35 * avg_rate
+            live_rem = (1.0 - f) / max(1e-6, live_rate)
+            blend = min(1.0, f / 0.12)
+            est_rem = max(0.2, est_duration * (1.0 - f))
+            return max(0.0, (1.0 - blend) * est_rem + blend * live_rem)
+        return max(0.2, est_duration - elapsed)
+
+    def start_prep(self, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            self._begin_stage_locked("prep", "Przygotowanie materiału HQ do anonimizacji", now_m)
+            self.anonymize_eta_seconds = self.anon_est
+            self.encode_eta_seconds = self.prep_est + self.enc_est
+            self.eta_seconds = self.anonymize_eta_seconds + self.encode_eta_seconds
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog, force=True)
+
+    def on_prep_progress(self, fraction: float, _encoded_sec: float = 0.0, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self.phase != "prep":
+                self._begin_stage_locked("prep", "Przygotowanie materiału HQ do anonimizacji", now_m)
+            f = min(1.0, max(0.0, float(fraction or 0.0)))
+            rem_prep = self._remaining_from_fraction_locked(f, self.prep_est, now_m)
+            span_start, span_end = self._spans["prep"]
+            self.progress = max(self.progress, round(span_start + (span_end - span_start) * f, 1))
+            self.anonymize_eta_seconds = self.anon_est
+            self.encode_eta_seconds = rem_prep + self.enc_est
+            self.eta_seconds = self.anonymize_eta_seconds + self.encode_eta_seconds
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog)
+
+    def start_anonymize(self, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            self._begin_stage_locked("anonymize", "Wykrywanie i zasłanianie głów", now_m)
+            self.anonymize_eta_seconds = self.anon_est
+            self.encode_eta_seconds = self.enc_est
+            self.eta_seconds = self.anonymize_eta_seconds + self.encode_eta_seconds
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog, force=True)
+
+    def on_anonymize_progress(self, fraction: float | None, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self.phase != "anonymize":
+                self._begin_stage_locked("anonymize", "Wykrywanie i zasłanianie głów", now_m)
+            if fraction is None:
+                elapsed = max(0.0, now_m - self._phase_started_at)
+                rem_anon = max(0.5, self.anon_est - elapsed)
+                f = min(0.95, elapsed / max(1.0, self.anon_est))
+            else:
+                f = min(1.0, max(0.0, float(fraction)))
+                rem_anon = self._remaining_from_fraction_locked(f, self.anon_est, now_m, window_sec=8.0)
+            span_start, span_end = self._spans["anonymize"]
+            self.progress = max(self.progress, round(span_start + (span_end - span_start) * f, 1))
+            self.anonymize_eta_seconds = rem_anon
+            self.encode_eta_seconds = self.enc_est
+            self.eta_seconds = rem_anon + self.enc_est
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog)
+
+    def start_encode(self, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        is_copy = (self.quality == "original" and (self.anonymized or self.fps_choice == "original"))
+        label = "Pakowanie kontenera wynikowego" if is_copy else "Kodowanie pliku wynikowego"
+        with self._lock:
+            self._begin_stage_locked("encode", label, now_m)
+            self.anonymize_eta_seconds = 0.0
+            self.encode_eta_seconds = self.enc_est
+            self.eta_seconds = self.enc_est
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog, force=True)
+
+    def on_encode_progress(self, fraction: float, _encoded_sec: float = 0.0, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self.phase != "encode":
+                is_copy = (self.quality == "original" and (self.anonymized or self.fps_choice == "original"))
+                label = "Pakowanie kontenera wynikowego" if is_copy else "Kodowanie pliku wynikowego"
+                self._begin_stage_locked("encode", label, now_m)
+            f = min(1.0, max(0.0, float(fraction or 0.0)))
+            rem_enc = self._remaining_from_fraction_locked(f, self.enc_est, now_m)
+            span_start, span_end = self._spans["encode"]
+            self.progress = max(self.progress, round(span_start + (span_end - span_start) * f, 1))
+            self.anonymize_eta_seconds = 0.0
+            self.encode_eta_seconds = rem_enc
+            self.eta_seconds = rem_enc
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog)
+
+    def finish_all(self, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self._proc_started_at is not None:
+                self.process_seconds = max(0.01, now_m - self._proc_started_at)
+            self.phase = "done"
+            self.stage = "Gotowe do pobrania"
+            self.progress = 100.0
+            self.speed_bps = 0.0
+            self.download_eta_seconds = 0.0
+            self.anonymize_eta_seconds = 0.0
+            self.encode_eta_seconds = 0.0
+            self.eta_seconds = 0.0
+            self.updated_at = time_module.time()
+
+    def snapshot(self, now: float | None = None) -> dict:
+        now_ts = time_module.time() if now is None else now
+        with self._lock:
+            age = min(1.5, max(0.0, now_ts - self.updated_at))
+            dl_eta = max(0.0, self.download_eta_seconds - (age if self.phase == "download" else 0.0))
+            anon_eta = (
+                max(0.0, self.anonymize_eta_seconds - (age if self.phase == "anonymize" else 0.0))
+                if self.anonymized
+                else 0.0
+            )
+            enc_eta = max(0.0, self.encode_eta_seconds - (age if self.phase in ("prep", "encode") else 0.0))
+            total_eta = dl_eta + anon_eta + enc_eta
+            return {
+                "phase": self.phase,
+                "stage": self.stage,
+                "progress": round(self.progress, 1),
+                "downloaded_bytes": self.downloaded_bytes,
+                "expected_bytes": self.expected_bytes,
+                "speed_bps": round(self.speed_bps, 1),
+                "clip_duration_seconds": round(self.clip_duration_seconds, 1),
+                "download_eta_seconds": round(dl_eta, 1),
+                "anonymize_eta_seconds": round(anon_eta, 1) if self.anonymized else 0.0,
+                "encode_eta_seconds": round(enc_eta, 1),
+                "eta_seconds": max(0, round(total_eta)),
+                "updated_at": self.updated_at,
+            }
+
+
 def update_download_job(job_id: str, **values):
     if not values:
         return
@@ -4597,13 +6038,26 @@ def update_download_job(job_id: str, **values):
 
 def job_row(row, now=None):
     now = time_module.time() if now is None else now
-    data = dict(zip(("id", "created_at", "started_at", "finished_at", "dvr_id", "dvr_name", "channel",
-                     "camera_name", "recording_date", "start_time", "end_time", "filename", "output_format",
-                     "quality", "fps", "anonymized", "status", "stage", "progress", "result_name", "error",
-                     "duration_seconds"), row))
+    columns = (
+        "id", "created_at", "started_at", "finished_at", "dvr_id", "dvr_name", "channel",
+        "camera_name", "recording_date", "start_time", "end_time", "filename", "output_format",
+        "quality", "fps", "anonymized", "status", "stage", "progress", "result_name", "error",
+        "duration_seconds", "clip_duration_seconds", "downloaded_bytes",
+    )
+    data = dict(zip(columns[:len(row)], row))
     data["anonymized"] = bool(data["anonymized"])
     data["progress"] = round(float(data["progress"]), 1)
     data["elapsed_seconds"] = round(max(0, (data["finished_at"] or now) - (data["started_at"] or data["created_at"])))
+    clip_sec = float(data.get("clip_duration_seconds") or 0.0)
+    if clip_sec <= 0:
+        clip_sec = estimate_requested_clip_seconds(data.get("filename"), data.get("start_time"), data.get("end_time"))
+    data["clip_duration_seconds"] = round(clip_sec, 1)
+    data["downloaded_bytes"] = int(data.get("downloaded_bytes") or 0)
+    data["expected_bytes"] = data["downloaded_bytes"] if data["status"] == "ready" else 0
+    data["speed_bps"] = 0.0
+    data["download_eta_seconds"] = 0.0
+    data["anonymize_eta_seconds"] = 0.0
+    data["encode_eta_seconds"] = 0.0
     return data
 
 
@@ -4617,6 +6071,13 @@ class DownloadJobs:
         self.dvr_locks_guard = Lock()
         self.active_cancels: dict[str, Event] = {}
         self.active_cancels_guard = Lock()
+        self.active_trackers: dict[str, DownloadProgressTracker] = {}
+        self.active_trackers_guard = Lock()
+
+    def get_live_telemetry(self, job_id: str, now: float | None = None) -> dict | None:
+        with self.active_trackers_guard:
+            tracker = self.active_trackers.get(job_id)
+        return tracker.snapshot(now=now) if tracker is not None else None
 
     def start(self):
         if self.threads:
@@ -4678,10 +6139,17 @@ class DownloadJobs:
 
     def _run(self, job_id: str):
         with sqlite3.connect("data/dvrs.db") as conn:
-            row = conn.execute("SELECT id, dvr_id, channel, recording_date, filename, start_time, end_time, output_format, quality, fps, anonymized FROM download_jobs WHERE id = ? AND status = 'queued'", (job_id,)).fetchone()
+            row = conn.execute(
+                """SELECT id, dvr_id, channel, recording_date, filename, start_time, end_time,
+                          output_format, quality, fps, anonymized, clip_duration_seconds
+                   FROM download_jobs WHERE id = ? AND status = 'queued'""",
+                (job_id,),
+            ).fetchone()
+            rates = load_historical_job_rates(conn, row[1]) if row else None
         if not row:
             return
-        _, dvr_id, channel, date, filename, start_time, end_time, output_format, quality, fps_choice, anonymized = row
+        (_, dvr_id, channel, date, filename, start_time, end_time,
+         output_format, quality, fps_choice, anonymized, stored_clip_sec) = row
         recorder_lock = self._dvr_lock(dvr_id)
         if not recorder_lock.acquire(blocking=False):
             # A number of NVRs allow only one archive session at a time.
@@ -4695,12 +6163,25 @@ class DownloadJobs:
         with self.active_cancels_guard:
             self.active_cancels[job_id] = cancel_event
 
-        started = time_module.time()
-        update_download_job(job_id, status="processing", stage="Pobieranie materiału z rejestratora", progress=1,
-                            started_at=started, error=None)
-
         def report(stage, progress):
-            update_download_job(job_id, stage=stage, progress=max(1, min(99, progress)))
+            update_download_job(job_id, stage=stage, progress=round(max(0.0, min(99.5, float(progress))), 1))
+
+        est_clip_sec = float(stored_clip_sec or 0.0) or estimate_requested_clip_seconds(filename, start_time, end_time)
+        tracker = DownloadProgressTracker(
+            job_id=job_id,
+            clip_seconds=est_clip_sec,
+            anonymized=bool(anonymized),
+            quality=quality,
+            fps_choice=fps_choice,
+            rates=rates,
+            persist_callback=report,
+        )
+        with self.active_trackers_guard:
+            self.active_trackers[job_id] = tracker
+
+        started = time_module.time()
+        update_download_job(job_id, status="processing", stage="Łączenie z rejestratorem", progress=0.0,
+                            started_at=started, error=None, clip_duration_seconds=round(est_clip_sec, 2))
 
         folder = None
         acquired = False
@@ -4716,10 +6197,24 @@ class DownloadJobs:
             folder, result, result_name = build_queued_recording(
                 dvr_id, channel, date, filename, start_time, end_time, output_format, quality,
                 fps_choice, bool(anonymized), report, is_cancelled=cancel_event.is_set,
+                tracker=tracker,
             )
-            update_download_job(job_id, status="ready", stage="Gotowe do pobrania", progress=100,
-                                finished_at=time_module.time(), duration_seconds=time_module.time() - started,
-                                result_path=str(result), result_name=result_name)
+            tracker.finish_all()
+            finished = time_module.time()
+            update_download_job(
+                job_id,
+                status="ready",
+                stage="Gotowe do pobrania",
+                progress=100,
+                finished_at=finished,
+                duration_seconds=finished - started,
+                clip_duration_seconds=round(tracker.clip_duration_seconds, 2),
+                download_seconds=round(tracker.download_seconds, 3),
+                process_seconds=round(tracker.process_seconds, 3),
+                downloaded_bytes=int(tracker.downloaded_bytes),
+                result_path=str(result),
+                result_name=result_name,
+            )
         except ArchiveCancelled:
             if folder:
                 shutil.rmtree(folder, ignore_errors=True)
@@ -4733,6 +6228,8 @@ class DownloadJobs:
                                 finished_at=time_module.time(), duration_seconds=time_module.time() - started,
                                 error=detail)
         finally:
+            with self.active_trackers_guard:
+                self.active_trackers.pop(job_id, None)
             with self.active_cancels_guard:
                 self.active_cancels.pop(job_id, None)
             if acquired:
@@ -4849,17 +6346,22 @@ def prepare_recording(dvr_id, channel, date, filename, start_time, end_time, pre
 
 
 def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time,
-                           output_format, quality, fps_choice, anonymize, report, is_cancelled=None):
+                           output_format, quality, fps_choice, anonymize, report,
+                           is_cancelled=None, tracker: DownloadProgressTracker | None = None):
     """Prepare one persisted queue item; the worker owns the temporary folder."""
     if output_format not in ("avi", "mp4") or quality not in ("original", "1080p", "720p", "480p"):
         raise HTTPException(status_code=422, detail="Nieprawidłowy format lub jakość nagrania.")
     _, ip, port, user, password = get_recording_dvr(dvr_id)
     start_time, end_time = validate_recording_request(date, filename, start_time, end_time)
     hikvision = is_hikvision_nvr(ip, user, password)
+    available = []
     if hikvision:
         hikvision_selections = select_hikvision_recordings(ip, user, password, channel, date,
                                                             filename, start_time, end_time)
         selections = []
+        selection = hikvision_selections[0]
+        actual_clip_sec = max(1.0, (selection["end"] - selection["start"]).total_seconds())
+        expected_bytes = hikvision_expected_bytes_from_uri(selection["playback_uri"])
     else:
         hikvision_selections = []
         available = get_recording_files(dvr_id, channel, date)["files"]
@@ -4892,49 +6394,123 @@ def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time
             selections = unique
         if not selections:
             raise HTTPException(status_code=404, detail="Brak nagrań w wybranym zakresie.")
+        actual_clip_sec = max(
+            1.0,
+            sum(max(0.0, (right - left).total_seconds()) for _, left, right in selections),
+        )
+        expected_bytes = estimate_quvii_selection_bytes(selections, available)
+
+    if tracker is not None:
+        tracker.configure_clip(actual_clip_sec, expected_bytes)
 
     scratch = Path("data/archive-jobs")
     scratch.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="download-", dir=scratch))
+    if tracker is not None:
+        tracker.work_dir = folder
     try:
         source = folder / ("source.mp4" if hikvision else "source.video")
-        report("Pobieranie materiału z rejestratora", 5)
+        if tracker is not None:
+            tracker.start_download()
+        else:
+            report("Pobieranie materiału z rejestratora", 0)
         if hikvision:
             selection = hikvision_selections[0]
-            codec, fps, _ = hikvision_download_video(ip, user, password, selection["playback_uri"],
-                                                      source, is_cancelled=is_cancelled)
+            codec, fps, _ = hikvision_download_video(
+                ip,
+                user,
+                password,
+                selection["playback_uri"],
+                source,
+                is_cancelled=is_cancelled,
+                progress_callback=(
+                    (lambda got, exp: tracker.on_download_progress(None, got, exp))
+                    if tracker is not None
+                    else None
+                ),
+            )
             selection_start, selection_end = selection["start"], selection["end"]
         else:
-            codec, fps, _ = save_video(ip, port, user, password, selections, source, is_cancelled=is_cancelled)
+            codec, fps, _ = save_video(
+                ip,
+                port,
+                user,
+                password,
+                selections,
+                source,
+                is_cancelled=is_cancelled,
+                progress_callback=(
+                    (lambda frac, got, _done_s, _tot_s: tracker.on_download_progress(frac, got))
+                    if tracker is not None
+                    else None
+                ),
+            )
             selection_start, selection_end = selections[0][1], selections[-1][2]
+        if tracker is not None:
+            tracker.finish_download()
         if is_cancelled and is_cancelled():
             raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
         target_fps = float(fps_choice) if fps_choice in ("15", "10") else None
         eff_fps = target_fps if (target_fps and target_fps < fps) else fps
         detector_input = folder / "detector-input.mp4"
         if anonymize:
-            report("Przygotowanie materiału HQ do anonimizacji", 35)
-            convert_video(source, detector_input, codec, fps, quality="original",
-                          source_is_container=hikvision,
-                          target_fps=target_fps if (target_fps and target_fps < fps) else None)
+            if tracker is not None:
+                tracker.start_prep()
+            else:
+                report("Przygotowanie materiału HQ do anonimizacji", 30)
+            convert_video(
+                source,
+                detector_input,
+                codec,
+                fps,
+                quality="original",
+                source_is_container=hikvision,
+                target_fps=target_fps if (target_fps and target_fps < fps) else None,
+                progress_callback=tracker.on_prep_progress if tracker is not None else None,
+                expected_duration_sec=actual_clip_sec,
+                is_cancelled=is_cancelled,
+            )
             if is_cancelled and is_cancelled():
                 raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
             masked = folder / "masked.mp4"
-            report("Wykrywanie i zasłanianie głów", 40)
-            anonymize_faces(detector_input, masked,
-                            lambda fraction: report("Wykrywanie i zasłanianie głów", 40 + (fraction or 0) * 45),
-                            is_cancelled=is_cancelled)
+            if tracker is not None:
+                tracker.start_anonymize()
+            else:
+                report("Wykrywanie i zasłanianie głów", 35)
+            anonymize_faces(
+                detector_input,
+                masked,
+                tracker.on_anonymize_progress
+                if tracker is not None
+                else (lambda fraction: report("Wykrywanie i zasłanianie głów", 35 + (fraction or 0) * 52)),
+                is_cancelled=is_cancelled,
+            )
             if is_cancelled and is_cancelled():
                 raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
-            report("Kodowanie pliku wynikowego", 86)
+            if tracker is not None:
+                tracker.start_encode()
+            else:
+                report("Kodowanie pliku wynikowego", 88)
             input_file, input_codec = masked, "h264"
         else:
             input_file, input_codec = source, codec
-            report("Kodowanie pliku wynikowego", 65)
+            if tracker is not None:
+                tracker.start_encode()
+            else:
+                report("Kodowanie pliku wynikowego", 85)
         result = folder / f"recording.{output_format}"
-        convert_video(input_file, result, input_codec, eff_fps, quality=quality,
-                      source_is_container=anonymize or hikvision,
-                      target_fps=target_fps if (not anonymize and target_fps and target_fps < fps) else None)
+        convert_video(
+            input_file,
+            result,
+            input_codec,
+            eff_fps,
+            quality=quality,
+            source_is_container=anonymize or hikvision,
+            target_fps=target_fps if (not anonymize and target_fps and target_fps < fps) else None,
+            progress_callback=tracker.on_encode_progress if tracker is not None else None,
+            expected_duration_sec=actual_clip_sec,
+            is_cancelled=is_cancelled,
+        )
         result_name = (f"nvr-{dvr_id}-kamera-{channel}-{selection_start:%Y-%m-%d_%H-%M-%S}_"
                        f"{selection_end:%H-%M-%S}.{output_format}")
         return folder, result, result_name
@@ -4963,6 +6539,7 @@ def create_download_job(payload: DownloadJobRequest, request: Request):
         raise HTTPException(status_code=422, detail="Numer kanału musi być dodatni.")
     start_time, end_time = validate_recording_request(payload.date, payload.filename,
                                                        payload.start_time, payload.end_time)
+    clip_seconds = estimate_requested_clip_seconds(payload.filename, start_time, end_time)
     with sqlite3.connect("data/dvrs.db") as conn:
         dvr = conn.execute("SELECT name FROM dvrs WHERE id = ?", (payload.dvr_id,)).fetchone()
         if not dvr:
@@ -4974,11 +6551,12 @@ def create_download_job(payload: DownloadJobRequest, request: Request):
         job_id, created = uuid4().hex, time_module.time()
         conn.execute('''INSERT INTO download_jobs
                      (id, owner_id, created_at, dvr_id, dvr_name, channel, camera_name, recording_date,
-                      start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Oczekuje w kolejce', 0)''',
+                      start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage,
+                      progress, clip_duration_seconds)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Oczekuje w kolejce', 0, ?)''',
                      (job_id, owner_id, created, payload.dvr_id, dvr[0], payload.channel, camera_name,
                       payload.date, start_time, end_time, payload.filename, payload.format, payload.quality,
-                      payload.fps, int(payload.anonymize)))
+                      payload.fps, int(payload.anonymize), round(clip_seconds, 2)))
     download_jobs.enqueue(job_id)
     return {"id": job_id, "status": "queued"}
 
@@ -4986,7 +6564,7 @@ def create_download_job(payload: DownloadJobRequest, request: Request):
 def load_owned_job(job_id: str, owner_id: str):
     columns = ("id, created_at, started_at, finished_at, dvr_id, dvr_name, channel, camera_name, recording_date, "
                "start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress, "
-               "result_name, error, duration_seconds")
+               "result_name, error, duration_seconds, clip_duration_seconds, downloaded_bytes")
     with sqlite3.connect("data/dvrs.db") as conn:
         row = conn.execute(f"SELECT {columns} FROM download_jobs WHERE id = ? AND owner_id = ?", (job_id, owner_id)).fetchone()
     if not row:
@@ -4997,24 +6575,111 @@ def load_owned_job(job_id: str, owner_id: str):
 @app.get("/api/download-jobs")
 def list_download_jobs(request: Request):
     owner_id = download_owner(request)
+    now = time_module.time()
     columns = ("id, created_at, started_at, finished_at, dvr_id, dvr_name, channel, camera_name, recording_date, "
                "start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress, "
-               "result_name, error, duration_seconds")
+               "result_name, error, duration_seconds, clip_duration_seconds, downloaded_bytes")
     with sqlite3.connect("data/dvrs.db") as conn:
-        rows = conn.execute(f"SELECT {columns} FROM download_jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT 100", (owner_id,)).fetchall()
-        average_row = conn.execute("SELECT AVG(duration_seconds) FROM download_jobs WHERE status = 'ready' AND duration_seconds > 0").fetchone()
-        active_count = conn.execute("SELECT COUNT(*) FROM download_jobs WHERE status = 'processing'").fetchone()[0]
-    average = max(30, round(average_row[0] or 90))
-    jobs = [job_row(row) for row in rows]
+        rows = conn.execute(
+            f"SELECT {columns} FROM download_jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT 100",
+            (owner_id,),
+        ).fetchall()
+        pending_rows = conn.execute(
+            """SELECT id, dvr_id, status, created_at, started_at, filename, start_time, end_time,
+                      quality, fps, anonymized, clip_duration_seconds, progress
+               FROM download_jobs
+               WHERE status IN ('processing', 'queued')
+               ORDER BY created_at ASC"""
+        ).fetchall()
+        rates_cache: dict[int | None, dict[str, float]] = {None: load_historical_job_rates(conn)}
+
+        def rates_for_dvr(did: int) -> dict[str, float]:
+            if did not in rates_cache:
+                rates_cache[did] = load_historical_job_rates(conn, did)
+            return rates_cache[did]
+
+        active_info: dict[str, dict] = {}
+        worker_slots: list[float] = []
+        dvr_free_at: dict[int, float] = {}
+        queued_rows = []
+
+        for (jid, did, st, c_at, s_at, fname, st_time, et_time, qual, fps_c, anon, clip_s, prog) in pending_rows:
+            if st == "processing":
+                live = download_jobs.get_live_telemetry(jid, now=now)
+                if live is not None:
+                    rem_eta = float(live["eta_seconds"])
+                    active_info[jid] = live
+                else:
+                    eff_clip = float(clip_s or 0.0) or estimate_requested_clip_seconds(fname, st_time, et_time)
+                    ests = estimate_job_stage_durations(eff_clip, bool(anon), qual, fps_c, rates_for_dvr(did))
+                    elapsed = max(0.0, now - float(s_at or c_at))
+                    frac_done = min(0.99, max(0.0, float(prog or 0.0) / 100.0))
+                    rem_from_prog = ests["total"] * (1.0 - frac_done) if frac_done > 0.02 else max(0.5, ests["total"] - elapsed)
+                    rem_eta = max(0.0, rem_from_prog)
+                    active_info[jid] = {
+                        "phase": "processing",
+                        "progress": round(float(prog or 0.0), 1),
+                        "clip_duration_seconds": round(eff_clip, 1),
+                        "download_eta_seconds": round(min(rem_eta, ests["download"] * (1.0 - frac_done)), 1),
+                        "anonymize_eta_seconds": round(ests["anonymize"] * (1.0 - frac_done), 1) if bool(anon) else 0.0,
+                        "encode_eta_seconds": round(ests["encode"] * (1.0 - frac_done), 1),
+                        "eta_seconds": round(rem_eta),
+                        "speed_bps": 0.0,
+                        "updated_at": now,
+                    }
+                worker_slots.append(rem_eta)
+                dvr_free_at[did] = max(dvr_free_at.get(did, 0.0), rem_eta)
+            elif st == "queued":
+                queued_rows.append((jid, did, fname, st_time, et_time, qual, fps_c, anon, clip_s))
+
+        while len(worker_slots) < ARCHIVE_JOB_LIMIT:
+            worker_slots.append(0.0)
+
+        queued_info: dict[str, dict] = {}
+        for pos, (jid, did, fname, st_time, et_time, qual, fps_c, anon, clip_s) in enumerate(queued_rows, start=1):
+            eff_clip = float(clip_s or 0.0) or estimate_requested_clip_seconds(fname, st_time, et_time)
+            ests = estimate_job_stage_durations(eff_clip, bool(anon), qual, fps_c, rates_for_dvr(did))
+            worker_slots.sort()
+            wait_sec = max(worker_slots[0], dvr_free_at.get(did, 0.0))
+            finish_sec = wait_sec + ests["total"]
+            worker_slots[0] = finish_sec
+            dvr_free_at[did] = finish_sec
+            queued_info[jid] = {
+                "phase": "queued",
+                "queue_position": pos,
+                "queue_wait_seconds": max(0, round(wait_sec)),
+                "clip_duration_seconds": round(eff_clip, 1),
+                "download_eta_seconds": round(ests["download"], 1),
+                "anonymize_eta_seconds": round(ests["anonymize"], 1) if bool(anon) else 0.0,
+                "encode_eta_seconds": round(ests["prep"] + ests["encode"], 1),
+                "eta_seconds": max(1, round(finish_sec)),
+            }
+
+    jobs = [job_row(row, now=now) for row in rows]
     for job in jobs:
-        if job["status"] == "queued":
-            with sqlite3.connect("data/dvrs.db") as conn:
-                before = conn.execute("SELECT COUNT(*) FROM download_jobs WHERE status = 'queued' AND created_at < ?", (job["created_at"],)).fetchone()[0]
-            job["queue_position"] = before + 1
-            job["eta_seconds"] = max(0, (before + max(0, active_count - ARCHIVE_JOB_LIMIT + 1)) * average)
-        elif job["status"] == "processing":
-            job["eta_seconds"] = max(0, average - job["elapsed_seconds"])
-    return {"jobs": jobs, "concurrency": ARCHIVE_JOB_LIMIT}
+        if job["status"] == "processing":
+            live = active_info.get(job["id"]) or download_jobs.get_live_telemetry(job["id"], now=now)
+            if live:
+                for key in (
+                    "phase", "stage", "progress", "downloaded_bytes", "expected_bytes",
+                    "speed_bps", "clip_duration_seconds", "download_eta_seconds",
+                    "anonymize_eta_seconds", "encode_eta_seconds", "eta_seconds", "updated_at",
+                ):
+                    if key in live and live[key] is not None:
+                        job[key] = live[key]
+            if not job["anonymized"]:
+                job["anonymize_eta_seconds"] = 0.0
+        elif job["status"] == "queued":
+            qinfo = queued_info.get(job["id"])
+            if qinfo:
+                job.update(qinfo)
+            else:
+                job["queue_position"] = 1
+                job["queue_wait_seconds"] = 0
+                job["eta_seconds"] = 5
+            if not job["anonymized"]:
+                job["anonymize_eta_seconds"] = 0.0
+    return {"jobs": jobs, "concurrency": ARCHIVE_JOB_LIMIT, "server_time": now}
 
 
 @app.get("/api/download-jobs/{job_id}/file")
@@ -5047,9 +6712,353 @@ def cancel_download_job(job_id: str, request: Request):
     return {"status": "cancelling", "id": job_id}
 
 
+def _normalize_thumb_time(value: str | None) -> str:
+    raw = (value or "12:00:00").strip()
+    if re.fullmatch(r"\d{2}:\d{2}", raw):
+        raw = f"{raw}:00"
+    try:
+        parsed = datetime.strptime(raw, "%H:%M:%S")
+        return parsed.strftime("%H:%M:%S")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Nieprawidłowy format godziny miniatury.") from exc
+
+
+def _channel_thumbnail_identity(dvr_id: int, channel: int) -> str:
+    channel_name = ""
+    cam_ip = ""
+    remote_id = ""
+    try:
+        with sqlite3.connect("data/dvrs.db") as conn:
+            ch_row = conn.execute(
+                "SELECT name FROM channels WHERE dvr_id = ? AND channel_number = ?",
+                (dvr_id, channel),
+            ).fetchone()
+            if ch_row and ch_row[0]:
+                channel_name = str(ch_row[0])
+            cam_row = conn.execute(
+                "SELECT cam_ip, remoteid FROM nvr_channel_cameras WHERE dvr_id = ? AND channel_number = ?",
+                (dvr_id, channel),
+            ).fetchone()
+            if cam_row:
+                cam_ip = str(cam_row[0] or "")
+                remote_id = str(cam_row[1] or "")
+    except sqlite3.Error:
+        pass
+    token = f"{dvr_id}:{channel}:{channel_name}:{cam_ip}:{remote_id}"
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def _capture_live_channel_jpeg(dvr_id: int, channel: int) -> tuple[bytes, str]:
+    resp = endpoint_nvr_channel_thumbnail(dvr_id, channel)
+    return bytes(resp.body), datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pick_closest_segment(segments: list[tuple[object, datetime, datetime]],
+                          wanted_dt: datetime) -> tuple[object, datetime] | None:
+    """Pick the recording segment covering wanted_dt (or closest to it on that day)."""
+    best = None
+    best_distance = float("inf")
+    for payload_obj, seg_start, seg_end in segments:
+        if seg_end <= seg_start:
+            continue
+        if seg_start <= wanted_dt <= seg_end:
+            # Prefer at least 4s margin before segment end so a full GOP is available
+            safe_dt = max(seg_start, min(wanted_dt, seg_end - timedelta(seconds=4)))
+            # If wanted_dt sits at the very tail (<2s) of an hourly segment, check if a better segment starts right after
+            tail_gap = (seg_end - wanted_dt).total_seconds()
+            dist = 0.5 if tail_gap < 2.0 else 0.0
+            if dist < best_distance:
+                best_distance = dist
+                best = (payload_obj, safe_dt)
+        elif wanted_dt < seg_start:
+            dist = (seg_start - wanted_dt).total_seconds()
+            if dist < best_distance:
+                best_distance = dist
+                best = (payload_obj, seg_start)
+        else:
+            dist = (wanted_dt - seg_end).total_seconds()
+            if dist < best_distance:
+                best_distance = dist
+                best = (payload_obj, max(seg_start, seg_end - timedelta(seconds=5)))
+    return best
+
+
+def _extract_hikvision_archive_jpeg(ip: str, user: str, password: str,
+                                    segment: dict, target_dt: datetime) -> tuple[bytes, datetime]:
+    binary = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")
+    if not binary:
+        raise ArchiveError("Brak FFmpeg na serwerze do wygenerowania miniatury.")
+    snap_start = max(segment["start"], min(target_dt, segment["end"] - timedelta(seconds=4)))
+    snap_end = min(segment["end"], snap_start + timedelta(seconds=8))
+    if snap_end <= snap_start:
+        snap_start, snap_end = segment["start"], segment["end"]
+    constrained_uri = hikvision_playback_uri_for_span(segment["playback_uri"], snap_start, snap_end)
+
+    url = f"http://{ip}/ISAPI/ContentMgmt/download"
+    password_manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    password_manager.add_password(None, url, user, password)
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPDigestAuthHandler(password_manager),
+        urllib.request.HTTPBasicAuthHandler(password_manager),
+    )
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<downloadRequest version="1.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+        f"<playbackURI>{html.escape(constrained_uri)}</playbackURI>"
+        "</downloadRequest>"
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/xml; charset=utf-8"}, method="POST"
+    )
+    scratch = Path("data/archive-tmp")
+    scratch.mkdir(parents=True, exist_ok=True)
+    tmp_path = Path(tempfile.mktemp(prefix="thumb-hik-", suffix=".mp4", dir=scratch))
+    try:
+        total = 0
+        with opener.open(req, timeout=12) as response, tmp_path.open("wb") as out:
+            while total < 1536 * 1024:
+                chunk = response.read(131072)
+                if not chunk:
+                    break
+                out.write(chunk)
+                total += len(chunk)
+        if total == 0:
+            raise ArchiveError("Hikvision nie zwrócił danych miniatury.")
+        proc = subprocess.run(
+            [
+                binary, "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", str(tmp_path),
+                "-frames:v", "1",
+                "-vf", "scale='min(640,iw)':-2",
+                "-q:v", "4",
+                "-f", "image2", "-vcodec", "mjpeg", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.startswith(b"\xff\xd8"):
+            raise ArchiveError("Nie udało się zdekodować miniatury z Hikvision.")
+        return proc.stdout, snap_start
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+        raise ArchiveError("Nie udało się pobrać klatki z archiwum Hikvision.") from exc
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _try_capture_archive_jpeg_for_date(dvr_id: int, ip: str, port: int, user: str, password: str,
+                                       hikvision: bool, channel: int, date_str: str,
+                                       target_time_str: str) -> tuple[bytes, str] | None:
+    wanted_dt = datetime.fromisoformat(f"{date_str}T{target_time_str}")
+    if hikvision:
+        day_start = datetime.strptime(date_str, "%Y-%m-%d")
+        raw_segments = hikvision_search_recordings(ip, user, password, channel, day_start, day_start + timedelta(days=1))
+        candidates = [(seg, seg["start"], seg["end"]) for seg in raw_segments]
+        picked = _pick_closest_segment(candidates, wanted_dt)
+        if not picked:
+            return None
+        seg, snap_dt = picked
+        jpeg, captured_dt = _extract_hikvision_archive_jpeg(ip, user, password, seg, snap_dt)
+        return jpeg, captured_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    files = get_recording_files(dvr_id, channel, date_str).get("files") or []
+    candidates = []
+    for item in files:
+        try:
+            rec = Recording.parse(item["filename"])
+            if rec.channel == channel:
+                candidates.append((rec, rec.start, rec.end))
+        except ArchiveError:
+            continue
+    picked = _pick_closest_segment(candidates, wanted_dt)
+    if not picked:
+        return None
+    rec, snap_dt = picked
+    recorder_lock = download_jobs._dvr_lock(dvr_id)
+    if not recorder_lock.acquire(blocking=False):
+        # Recorder is currently busy streaming a full recording export; avoid competing binary sessions.
+        return None
+    try:
+        jpeg, captured_dt = extract_archive_jpeg(ip, port, user, password, rec, snap_dt)
+        return jpeg, captured_dt.strftime("%Y-%m-%d %H:%M:%S")
+    finally:
+        recorder_lock.release()
+
+
+def _prune_old_orientation_thumbnails(max_age_seconds: int = 14 * 86400) -> None:
+    if not CAMERA_THUMB_DIR.exists():
+        return
+    cutoff = time_module.time() - max_age_seconds
+    for item in CAMERA_THUMB_DIR.iterdir():
+        try:
+            if item.is_file() and item.stat().st_mtime < cutoff:
+                item.unlink()
+        except OSError:
+            pass
+
+
+@app.get("/api/recordings/orientation-thumbnail")
+def recording_orientation_thumbnail(
+    dvr_id: int,
+    channel: int,
+    mode: Literal["auto_noon", "custom", "live"] = "auto_noon",
+    date: str | None = None,
+    time: str = "12:00",
+    hint_date: str | None = None,
+    force: bool = False,
+):
+    """Return a single static orientation JPEG identifying the camera's location (no video preview)."""
+    if channel < 1:
+        raise HTTPException(status_code=422, detail="Numer kanału musi być dodatni.")
+    target_time_str = "12:00:00" if mode == "auto_noon" else _normalize_thumb_time(time)
+    custom_date = (date or "").strip() or None
+    if custom_date is not None:
+        try:
+            datetime.strptime(custom_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Nieprawidłowy format daty miniatury.") from exc
+    valid_hint_date = None
+    if hint_date:
+        try:
+            datetime.strptime(hint_date.strip(), "%Y-%m-%d")
+            valid_hint_date = hint_date.strip()
+        except ValueError:
+            valid_hint_date = None
+
+    now_local = datetime.now()
+    target_tod = datetime.strptime(target_time_str, "%H:%M:%S").time()
+    passed_today = (now_local.time() >= (datetime.combine(now_local.date(), target_tod) + timedelta(minutes=2)).time())
+    today_str = now_local.strftime("%Y-%m-%d")
+    yesterday_str = (now_local - timedelta(days=1)).strftime("%Y-%m-%d")
+    default_bucket = today_str if passed_today else yesterday_str
+
+    identity = _channel_thumbnail_identity(dvr_id, channel)
+    CAMERA_THUMB_DIR.mkdir(parents=True, exist_ok=True)
+    if mode == "live":
+        cache_stem = f"nvr_{dvr_id}_ch_{channel}_{identity}_live"
+        max_cache_age = 15.0
+    elif mode == "custom":
+        day_token = custom_date or default_bucket
+        time_token = target_time_str.replace(":", "")
+        cache_stem = f"nvr_{dvr_id}_ch_{channel}_{identity}_custom_{day_token}_{time_token}"
+        max_cache_age = 86400.0
+    else:
+        cache_stem = f"nvr_{dvr_id}_ch_{channel}_{identity}_noon_{default_bucket}"
+        max_cache_age = 86400.0
+
+    jpg_path = CAMERA_THUMB_DIR / f"{cache_stem}.jpg"
+    meta_path = CAMERA_THUMB_DIR / f"{cache_stem}.json"
+
+    if not force and jpg_path.is_file() and meta_path.is_file():
+        try:
+            age = time_module.time() - jpg_path.stat().st_mtime
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            effective_ttl = 300.0 if (mode != "live" and meta.get("source") == "live") else max_cache_age
+            if age <= effective_ttl:
+                jpeg_bytes = jpg_path.read_bytes()
+                if jpeg_bytes.startswith(b"\xff\xd8"):
+                    return Response(
+                        content=jpeg_bytes,
+                        media_type="image/jpeg",
+                        headers={
+                            "Cache-Control": "no-store",
+                            "X-Thumb-Source": str(meta.get("source") or "archive"),
+                            "X-Thumb-Timestamp": str(meta.get("captured_at") or ""),
+                            "X-Thumb-Fallback": "1" if meta.get("fallback") else "0",
+                        },
+                    )
+        except (OSError, ValueError):
+            pass
+
+    if mode == "live":
+        try:
+            jpeg_bytes, captured_str = _capture_live_channel_jpeg(dvr_id, channel)
+            source_kind, used_fallback = "live", False
+        except Exception:
+            _, ip, port, user, password = get_recording_dvr(dvr_id)
+            hik = is_hikvision_nvr(ip, user, password)
+            arch = None
+            for d_candidate in dict.fromkeys(filter(None, [today_str, yesterday_str, valid_hint_date])):
+                try:
+                    arch = _try_capture_archive_jpeg_for_date(
+                        dvr_id, ip, port, user, password, hik, channel, d_candidate, "12:00:00"
+                    )
+                    if arch:
+                        break
+                except Exception:
+                    continue
+            if not arch:
+                raise HTTPException(status_code=502, detail="Brak obrazu na żywo oraz brak nagrań dla tej kamery.")
+            jpeg_bytes, captured_str = arch
+            source_kind, used_fallback = "archive", True
+    else:
+        _, ip, port, user, password = get_recording_dvr(dvr_id)
+        hik = is_hikvision_nvr(ip, user, password)
+        if mode == "custom" and custom_date:
+            date_candidates = [custom_date]
+        else:
+            ordered = [today_str, yesterday_str] if passed_today else [yesterday_str, today_str]
+            if valid_hint_date:
+                ordered.append(valid_hint_date)
+            date_candidates = list(dict.fromkeys(ordered))
+
+        arch = None
+        for d_candidate in date_candidates:
+            try:
+                arch = _try_capture_archive_jpeg_for_date(
+                    dvr_id, ip, port, user, password, hik, channel, d_candidate, target_time_str
+                )
+                if arch:
+                    break
+            except Exception:
+                continue
+
+        if arch:
+            jpeg_bytes, captured_str = arch
+            source_kind, used_fallback = "archive", False
+        else:
+            try:
+                jpeg_bytes, captured_str = _capture_live_channel_jpeg(dvr_id, channel)
+                source_kind = "live"
+                used_fallback = bool(mode == "custom" and custom_date)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Nie udało się pobrać miniatury z godz. 12:00 ani obrazu na żywo z kamery.",
+                ) from exc
+
+    try:
+        jpg_path.write_bytes(jpeg_bytes)
+        meta_path.write_text(
+            json.dumps({"source": source_kind, "captured_at": captured_str, "fallback": used_fallback}),
+            encoding="utf-8",
+        )
+        _prune_old_orientation_thumbnails()
+    except OSError:
+        pass
+
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Thumb-Source": source_kind,
+            "X-Thumb-Timestamp": captured_str,
+            "X-Thumb-Fallback": "1" if used_fallback else "0",
+        },
+    )
+
+
 @app.get("/api/recordings/preview")
 def preview_recording(
     dvr_id: int, channel: int, date: str, filename: str | None = None,
     start_time: str | None = None, end_time: str | None = None,
 ):
-    return prepare_recording(dvr_id, channel, date, filename, start_time, end_time, True)
+    raise HTTPException(
+        status_code=403,
+        detail="Podgląd wideo nagrań archiwalnych jest wyłączony.",
+    )

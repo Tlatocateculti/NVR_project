@@ -5,7 +5,16 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
-from quii_archive import ArchiveError, Recording, archive_frames, frame_time, packed_time, read_exact, save_video
+from quii_archive import (
+    ArchiveError,
+    Recording,
+    archive_frames,
+    extract_archive_jpeg,
+    frame_time,
+    packed_time,
+    read_exact,
+    save_video,
+)
 
 
 FILENAME = "01_2026-10-28-05-43-06_4350_01_01_235208705_3589_00_00_1039869_37"
@@ -126,6 +135,66 @@ class ArchiveTests(unittest.TestCase):
                 Path(folder) / "payload.bin")
         self.assertEqual((codec, count), ("hevc", 3))
         self.assertAlmostEqual(fps, 1 / 0.058)
+
+    def test_save_video_emits_monotonic_progress_and_bytes(self):
+        recording = Recording.parse(FILENAME)
+        records = []
+        for index in range(6):
+            frame = bytearray(30)
+            frame[:4] = b"\0\0\x01" + bytes((0xe1 if index == 0 else 0xe0,))
+            struct.pack_into("<I", frame, 4, 10)
+            struct.pack_into("<I", frame, 8, packed_time(recording.start + timedelta(seconds=index * 2)))
+            struct.pack_into("<H", frame, 12, 0)
+            frame[14:16] = bytes((1, 100))
+            frame[20:] = b"0123456789"
+            records.append(bytes(frame))
+        events = []
+        fake_clock = iter([0.0, 0.1, 0.4, 0.5, 0.8, 1.1, 1.5, 2.0])
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("quii_archive.archive_frames", return_value=iter(records)), \
+                patch("quii_archive.time.monotonic", side_effect=lambda: next(fake_clock)):
+            save_video(
+                "device", 34567, "user", "secret",
+                [(recording, recording.start, recording.start + timedelta(seconds=10))],
+                Path(folder) / "payload.bin",
+                progress_callback=lambda frac, total, clip_done, clip_tot: events.append(
+                    (frac, total, clip_done, clip_tot)
+                ),
+            )
+        self.assertGreaterEqual(len(events), 4)
+        fractions = [item[0] for item in events]
+        byte_totals = [item[1] for item in events]
+        self.assertEqual(fractions, sorted(fractions))
+        self.assertEqual(byte_totals, sorted(byte_totals))
+        self.assertEqual(fractions[-1], 1.0)
+        self.assertEqual(byte_totals[-1], 50)
+
+    def test_extract_archive_jpeg_stops_immediately_after_first_keyframe(self):
+        recording = Recording.parse(FILENAME)
+        consumed = 0
+
+        def frame_stream():
+            nonlocal consumed
+            for index in range(50):
+                consumed += 1
+                frame = bytearray(28)
+                frame[:4] = b"\0\0\x01" + bytes((0xe1 if index == 1 else 0xe0,))
+                struct.pack_into("<I", frame, 4, 8)
+                struct.pack_into("<I", frame, 8, packed_time(recording.start + timedelta(seconds=index)))
+                struct.pack_into("<H", frame, 12, 0)
+                frame[14:16] = bytes((1, 100))
+                frame[20:] = b"12345678"
+                yield bytes(frame)
+
+        fake_proc = unittest.mock.MagicMock(returncode=0, stdout=b"\xff\xd8fake-jpeg-bytes\xff\xd9")
+        with patch("quii_archive.archive_frames", side_effect=lambda *args, **kwargs: frame_stream()), \
+                patch("quii_archive.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("quii_archive.subprocess.run", return_value=fake_proc):
+            jpeg, stamp = extract_archive_jpeg("device", 34567, "user", "secret", recording, recording.start)
+        self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+        self.assertEqual(stamp, recording.start + timedelta(seconds=1))
+        # Consumed only pre-keyframe (1) + keyframe (1) + 2 follow-up frames = 4 out of 50
+        self.assertEqual(consumed, 4)
 
 
 if __name__ == "__main__":
