@@ -30,6 +30,12 @@ from quii_archive import (
 )
 from local_runtime import LocalRelay
 from live_proxy import open_mp4_proxy
+from status_log import (
+    CATEGORY_LABELS as STATUS_CATEGORY_LABELS,
+    SEVERITY_LABELS as STATUS_SEVERITY_LABELS,
+    StatusLogStore,
+    classify_error,
+)
 from auth import callback_url, oauth, settings as auth_settings
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
@@ -58,11 +64,48 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 async def app_lifespan(app):
     local_relay.start()
     download_jobs.start()
+    status_log.prune()
+    status_log.log(
+        severity="info",
+        category="system",
+        code="APP_STARTED",
+        title="Aplikacja uruchomiona",
+        message="Serwer NVR został uruchomiony i zainicjował usługi podglądu oraz pobierania.",
+        dedup_window=0,
+    )
+    if not (os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")):
+        status_log.log(
+            severity="critical",
+            category="system",
+            code="FFMPEG_MISSING",
+            title="Brak FFmpeg",
+            message="Nie znaleziono narzędzia FFmpeg — podgląd MP4 i eksport nagrań mogą nie działać.",
+            hint="Zainstaluj pakiet ffmpeg lub ustaw zmienną środowiskową FFMPEG_BIN.",
+        )
+    if not (os.environ.get("FFPROBE_BIN") or shutil.which("ffprobe")):
+        status_log.log(
+            severity="high",
+            category="system",
+            code="FFPROBE_MISSING",
+            title="Brak FFprobe",
+            message="Nie znaleziono narzędzia FFprobe — weryfikacja parametrów strumieni RTSP jest wyłączona.",
+            hint="Zainstaluj pakiet ffmpeg (zawierający ffprobe) lub ustaw FFPROBE_BIN.",
+        )
     Thread(target=warm_direct_camera_inventory, daemon=True, name="nvr-direct-cam-warmup").start()
     scheduler = asyncio.create_task(time_sync_scheduler())
+    health_monitor = asyncio.create_task(stream_health_monitor())
     try:
         yield
     finally:
+        status_log.log(
+            severity="info",
+            category="system",
+            code="APP_STOPPING",
+            title="Zatrzymywanie aplikacji",
+            message="Serwer NVR jest zatrzymywany.",
+            dedup_window=0,
+        )
+        health_monitor.cancel()
         scheduler.cancel()
         download_jobs.stop()
         local_relay.stop()
@@ -97,8 +140,14 @@ DIRECT_CAMERA_PROBE_CACHE: dict[tuple[str, str, int], tuple[float, dict]] = {}
 HIKVISION_SEARCH_RESULT_LIMIT = 64
 DISCOVERY_JOB_LOCK = Lock()
 DISCOVERY_CANCEL = Event()
-DISCOVERY_JOB: dict = {"running": False, "cancelled": False, "network": "", "completed": 0,
-                       "total": 0, "devices": [], "error": "", "networks": [], "network_index": 0}
+DISCOVERY_JOB: dict = {
+    "running": False, "cancelled": False, "phase": "idle",
+    "network": "", "network_index": 0, "network_completed": 0, "network_total": 0,
+    "completed": 0, "total": 0,
+    "current_ip": "", "batch_start": "", "batch_end": "",
+    "started_at": 0.0, "elapsed_seconds": 0.0, "rate_per_second": 0.0, "eta_seconds": None,
+    "devices": [], "error": "", "networks": [],
+}
 
 os.makedirs("data", exist_ok=True)
 
@@ -178,6 +227,18 @@ class DeviceCategory(BaseModel):
     hidden: bool = False
 
 
+class CameraViewSlot(BaseModel):
+    key: str
+    label: str = ""
+    hq: bool = False
+
+
+class CameraViewPayload(BaseModel):
+    name: str
+    layout: str = "2x2"
+    slots: list[CameraViewSlot | None] = []
+
+
 class TimeSyncSettings(BaseModel):
     source: Literal["container", "ntp", "manual"] = "container"
     ntp_server: str = "pool.ntp.org"
@@ -221,6 +282,31 @@ class ChannelConfigUpdate(BaseModel):
 
 class ChannelCameraTimeSyncRequest(BaseModel):
     password: str = ""
+
+
+class StatusLogSettingsUpdate(BaseModel):
+    retention_days: int | None = None
+    max_entries: int | None = None
+    min_severity: Literal["info", "low", "medium", "high", "critical"] | None = None
+    enabled_categories: list[str] | None = None
+    diagnose_interval_seconds: int | None = None
+    dedup_window_seconds: int | None = None
+    status_poll_cache_seconds: int | None = None
+
+
+class ClientStatusEvent(BaseModel):
+    severity: Literal["info", "low", "medium", "high", "critical"] = "low"
+    category: str = "bandwidth"
+    code: str = "CLIENT_WARNING"
+    title: str = ""
+    message: str
+    hint: str = ""
+    detail: str = ""
+    device_type: str = ""
+    device_id: int | None = None
+    device_name: str = ""
+    device_ip: str = ""
+    channel: int | None = None
 
 
 def tdk_aes_encrypt_with_key(plaintext: str, key_hex: str) -> str:
@@ -271,7 +357,18 @@ def tdk_send_command(ip: str, user: str, password: str, command: str, content: s
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             xml_text = resp.read().decode("utf-8", errors="replace")
         return ET.fromstring(xml_text)
-    except (urllib.error.URLError, TimeoutError, OSError, ET.ParseError):
+    except (urllib.error.URLError, TimeoutError, OSError, ET.ParseError) as exc:
+        if "status_log" in globals():
+            status_log.log_classified(
+                exc,
+                title=f"TDKCGI: {command}",
+                context="command" if isinstance(exc, (ET.ParseError, TimeoutError)) else "connection",
+                device_type="nvr",
+                device_ip=ip,
+                port=80,
+                protocol="TDKCGI",
+                dedup_window=120.0,
+            )
         return None
 
 
@@ -405,7 +502,15 @@ class SafeDVRIPCam(DVRIPCam):
 
         ret = res.get("Ret", 0)
         if ret not in (100, 515):
-            return False, f"Rejestrator odrzucił logowanie (kod Ret={ret})"
+            info = classify_error(
+                res.get("Error") or f"Ret={ret}",
+                context="auth",
+                device_ip=self.ip,
+                port=self.port,
+                protocol="NETIP",
+                ret_code=ret if isinstance(ret, int) else None,
+            )
+            return False, info["message"]
 
         session_str = res.get("SessionID")
         if isinstance(session_str, str) and session_str.startswith("0x"):
@@ -414,8 +519,19 @@ class SafeDVRIPCam(DVRIPCam):
         return True, "OK"
 
 
+DB_PATH = "data/dvrs.db"
+
+
+def connect_db(db_path: str = DB_PATH, timeout: float = 5.0) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=timeout)
+    conn.execute(f"PRAGMA busy_timeout = {max(0, int(timeout * 1000))}")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    return conn
+
+
 def init_db():
-    conn = sqlite3.connect('data/dvrs.db')
+    conn = connect_db(timeout=10.0)
+    conn.execute("PRAGMA journal_mode = WAL")
     c = conn.cursor()
     c.execute('''CREATE TABLE IF NOT EXISTS dvrs
                  (id INTEGER PRIMARY KEY, name TEXT, ip TEXT, port INTEGER, user TEXT, password TEXT,
@@ -520,11 +636,18 @@ def init_db():
     # Connection state is transient and must never be persisted as part of a
     # channel name. Remove labels written by older versions of the application.
     c.execute("UPDATE channels SET name = REPLACE(name, ' [offline]', '') WHERE name LIKE '% [offline]'")
+    c.execute('''CREATE TABLE IF NOT EXISTS camera_views
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                  layout TEXT NOT NULL DEFAULT '2x2',
+                  slots_json TEXT NOT NULL DEFAULT '[]',
+                  updated_at REAL NOT NULL DEFAULT 0)''')
     conn.commit()
     conn.close()
 
 
 init_db()
+status_log = StatusLogStore("data/dvrs.db")
 
 
 def fetch_nvr_channels(nvr: NVR) -> list[dict]:
@@ -540,6 +663,16 @@ def fetch_nvr_channels(nvr: NVR) -> list[dict]:
     try:
         ok, msg = cam.safe_login()
         if not ok:
+            status_log.log_classified(
+                msg,
+                title=f"Logowanie do NVR ({nvr.name or nvr.ip})",
+                context="auth",
+                device_type="nvr",
+                device_name=nvr.name or "",
+                device_ip=nvr.ip,
+                port=nvr.port,
+                protocol="NETIP",
+            )
             raise HTTPException(status_code=401, detail=msg)
 
         session_hex = f"0x{cam.session:08X}"
@@ -574,7 +707,17 @@ def fetch_nvr_channels(nvr: NVR) -> list[dict]:
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Błąd komunikacji z NVR: {str(e)}")
+        info = status_log.log_classified(
+            e,
+            title=f"Komunikacja z NVR ({nvr.name or nvr.ip})",
+            context="connection",
+            device_type="nvr",
+            device_name=nvr.name or "",
+            device_ip=nvr.ip,
+            port=nvr.port,
+            protocol="NETIP",
+        )
+        raise HTTPException(status_code=400, detail=info["message"])
     finally:
         try:
             cam.close()
@@ -958,7 +1101,7 @@ def resolve_masked_channel_password(dvr_id: int, channel_number: int,
     """Resolve a usable camera password when firmware masks ('******') or omits it."""
     is_masked = raw_password is None or (bool(raw_password) and set(raw_password) == {"*"})
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             override = conn.execute(
                 "SELECT password FROM nvr_channel_credentials WHERE dvr_id = ? AND channel_number = ?",
                 (dvr_id, channel_number),
@@ -1046,7 +1189,7 @@ def invalidate_nvr_channel_streams(dvr_id: int, channel_number: int | None = Non
 def _load_persisted_nvr_channel_cameras(dvr_id: int) -> dict[int, dict]:
     configs: dict[int, dict] = {}
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             rows = conn.execute(
                 """SELECT channel_number, enabled, cam_ip, cam_port, cam_user, cam_password,
                           remoteid, protocol, main_rtsp_path, sub_rtsp_path
@@ -1103,7 +1246,7 @@ def _save_persisted_nvr_channel_cameras(dvr_id: int, configs: dict[int, dict]) -
                 sub_path,
                 now,
             ))
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             conn.execute("DELETE FROM nvr_channel_cameras WHERE dvr_id = ?", (dvr_id,))
             if rows:
                 conn.executemany(
@@ -1127,7 +1270,7 @@ def _update_persisted_channel_rtsp_path(dvr_id: int, channel: int, stream_id: in
         if verified_password is not None:
             cached[1][channel]["password"] = verified_password
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             if verified_password is not None:
                 conn.execute(
                     f"UPDATE nvr_channel_cameras SET {col} = ?, cam_password = ?, updated_at = ? WHERE dvr_id = ? AND channel_number = ?",
@@ -1225,7 +1368,7 @@ def get_nvr_channel_camera_config(dvr_id: int, channel: int) -> dict | None:
             return cached[1].get(channel)
 
         try:
-            conn = sqlite3.connect("data/dvrs.db")
+            conn = connect_db()
             try:
                 row = conn.execute("SELECT ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
             finally:
@@ -1532,7 +1675,7 @@ def _candidate_direct_rtsp_paths(cam_cfg: dict, stream_id: int) -> list[tuple[in
         add(rtsp_port, saved_path)
 
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             standalone = conn.execute(
                 "SELECT port, rtsp_path FROM cameras WHERE ip = ?", (cam_ip,)
             ).fetchone()
@@ -1677,7 +1820,7 @@ def ensure_go2rtc_stream(dvr_id: int, channel: int, stream: int = 2) -> str:
         local_relay.ensure()
     except OSError as exc:
         raise HTTPException(status_code=503, detail="Przekaźnik obrazu jest uruchamiany. Spróbuj ponownie za chwilę.") from exc
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,))
     row = c.fetchone()
@@ -1752,7 +1895,7 @@ def warm_direct_camera_inventory() -> None:
         pass
 
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             dvr_ids = [r[0] for r in conn.execute("SELECT id FROM dvrs").fetchall() if isinstance(r, tuple)]
     except Exception:
         return
@@ -1879,7 +2022,7 @@ def camera_connection_from_registered_nvr(ip: str) -> tuple[str, str, str] | Non
     the authoritative source for that camera's account; it is never returned
     from an API or logged.
     """
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         recorders = conn.execute("SELECT ip, user, password FROM dvrs").fetchall()
     finally:
@@ -2180,15 +2323,55 @@ def verify_camera_rtsp(camera: Camera) -> None:
             capture_output=True, text=True, timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise HTTPException(status_code=400, detail="Nie udało się połączyć ze strumieniem RTSP kamery.") from exc
+        info = status_log.log_classified(
+            exc,
+            title=f"Strumień RTSP kamery ({camera.name or camera.ip})",
+            context="rtsp",
+            device_type="camera",
+            device_name=camera.name or "",
+            device_ip=camera.ip,
+            port=camera.port,
+            protocol="RTSP",
+        )
+        raise HTTPException(status_code=400, detail=info["message"]) from exc
     if result.returncode != 0 or "codec_type=video" not in result.stdout:
         detail = result.stderr.lower()
         if "401" in detail or "unauthorized" in detail or "authorization" in detail:
-            message = "Kamera odrzuciła logowanie RTSP — sprawdź użytkownika i hasło urządzenia."
+            info = status_log.log_classified(
+                "401 Unauthorized: Kamera odrzuciła logowanie RTSP",
+                title=f"Autoryzacja RTSP ({camera.name or camera.ip})",
+                context="auth",
+                device_type="camera",
+                device_name=camera.name or "",
+                device_ip=camera.ip,
+                port=camera.port,
+                protocol="RTSP",
+            )
+            message = info["message"]
         elif "404" in detail or "not found" in detail or "describe" in detail:
-            message = "Kamera nie zaakceptowała ścieżki RTSP. Sprawdź profil/ścieżkę producenta."
+            info = status_log.log_classified(
+                "404 Not Found: Kamera nie zaakceptowała ścieżki RTSP",
+                title=f"Ścieżka RTSP ({camera.name or camera.ip})",
+                context="rtsp",
+                device_type="camera",
+                device_name=camera.name or "",
+                device_ip=camera.ip,
+                port=camera.port,
+                protocol="RTSP",
+            )
+            message = info["message"]
         else:
-            message = "Kamera nie zwróciła strumienia wideo RTSP."
+            info = status_log.log_classified(
+                result.stderr or "Kamera nie zwróciła strumienia wideo RTSP.",
+                title=f"Brak obrazu RTSP ({camera.name or camera.ip})",
+                context="video",
+                device_type="camera",
+                device_name=camera.name or "",
+                device_ip=camera.ip,
+                port=camera.port,
+                protocol="RTSP",
+            )
+            message = info["message"]
         raise HTTPException(status_code=400, detail=message)
 
 
@@ -2197,7 +2380,7 @@ def ensure_camera_stream(camera_id: int, stream: int = 2) -> str:
         local_relay.ensure()
     except OSError as exc:
         raise HTTPException(status_code=503, detail="Przekaźnik obrazu jest uruchamiany. Spróbuj ponownie za chwilę.") from exc
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute("SELECT ip, port, user, password, rtsp_path FROM cameras WHERE id = ?", (camera_id,)).fetchone()
     finally:
@@ -2208,7 +2391,7 @@ def ensure_camera_stream(camera_id: int, stream: int = 2) -> str:
     camera = Camera(name="", ip=ip, port=port, user=user or "", password=password or "", rtsp_path=path)
     resolve_camera_connection(camera)
     if (camera.port, camera.user, camera.password, camera.rtsp_path) != (port, user, password, path):
-        conn = sqlite3.connect("data/dvrs.db")
+        conn = connect_db()
         try:
             conn.execute("UPDATE cameras SET port = ?, user = ?, password = ?, rtsp_path = ? WHERE id = ?",
                          (camera.port, camera.user, camera.password, camera.rtsp_path, camera_id))
@@ -2366,7 +2549,7 @@ def known_device_network_targets(limit: int = 1024) -> list[str]:
     Docker bridge. Saved recorder/camera addresses are therefore the most
     reliable discovery scope for the user's actual LAN.
     """
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         ips = [row[0] for row in conn.execute("SELECT ip FROM dvrs UNION SELECT ip FROM cameras")]
     finally:
@@ -2386,7 +2569,7 @@ def known_device_network_targets(limit: int = 1024) -> list[str]:
 
 def known_device_networks() -> list[ipaddress.IPv4Network]:
     """Return /24s inferred from saved devices, without expanding them yet."""
-    conn = sqlite3.connect("data/dvrs.db", timeout=0.2)
+    conn = connect_db(timeout=0.2)
     try:
         ips = [row[0] for row in conn.execute("SELECT ip FROM dvrs UNION SELECT ip FROM cameras")]
     finally:
@@ -2403,7 +2586,7 @@ def known_device_networks() -> list[ipaddress.IPv4Network]:
 
 
 def saved_discovery_networks() -> list[ipaddress.IPv4Network]:
-    conn = sqlite3.connect("data/dvrs.db", timeout=0.2)
+    conn = connect_db(timeout=0.2)
     try:
         rows = conn.execute("SELECT cidr FROM discovery_networks").fetchall()
     finally:
@@ -2425,7 +2608,7 @@ def remember_discovery_network(ip: str) -> None:
     except ValueError:
         return
     now = time_module.time()
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         conn.execute("""INSERT INTO discovery_networks (cidr, first_seen_at, last_seen_at, devices_seen)
                         VALUES (?, ?, ?, 1)
@@ -2573,16 +2756,41 @@ def ssdp_discover() -> list[dict]:
     return list(found.values())
 
 
+def _update_discovery_timing(job: dict) -> None:
+    started = float(job.get("started_at") or 0.0)
+    if started <= 0:
+        return
+    elapsed = max(0.0, time.time() - started)
+    completed = int(job.get("completed") or 0)
+    total = int(job.get("total") or 0)
+    rate = (completed / elapsed) if elapsed > 0.2 and completed > 0 else 0.0
+    remaining = max(0, total - completed)
+    eta = (remaining / rate) if rate > 0 and remaining > 0 else (0.0 if remaining == 0 else None)
+    job["elapsed_seconds"] = round(elapsed, 1)
+    job["rate_per_second"] = round(rate, 1)
+    job["eta_seconds"] = round(eta, 1) if eta is not None else None
+
+
 def full_local_scan_worker(networks: list[ipaddress.IPv4Network], user: str, password: str) -> None:
     found: dict[str, dict] = {}
+    cancelled = False
     try:
-        for network in networks:
+        for idx, network in enumerate(networks, start=1):
+            network_total = max(0, network.num_addresses - 2)
             with DISCOVERY_JOB_LOCK:
                 if DISCOVERY_CANCEL.is_set():
                     DISCOVERY_JOB["cancelled"] = True
+                    DISCOVERY_JOB["phase"] = "cancelled"
+                    cancelled = True
                     break
+                DISCOVERY_JOB["phase"] = "scanning"
                 DISCOVERY_JOB["network"] = str(network)
-                DISCOVERY_JOB["network_index"] = networks.index(network) + 1
+                DISCOVERY_JOB["network_index"] = idx
+                DISCOVERY_JOB["network_completed"] = 0
+                DISCOVERY_JOB["network_total"] = network_total
+                DISCOVERY_JOB["current_ip"] = ""
+                DISCOVERY_JOB["batch_start"] = ""
+                DISCOVERY_JOB["batch_end"] = ""
             hosts = (str(host) for host in network.hosts())
             while not DISCOVERY_CANCEL.is_set():
                 batch = []
@@ -2593,23 +2801,59 @@ def full_local_scan_worker(networks: list[ipaddress.IPv4Network], user: str, pas
                     pass
                 if not batch:
                     break
-                with ThreadPoolExecutor(max_workers=48) as pool:
-                    futures = [pool.submit(scan_host, ip, user, password) for ip in batch]
-                    for future in as_completed(futures):
-                        result = future.result()
-                        if result:
-                            found[result["ip"]] = result
-                            remember_discovery_network(result["ip"])
-                            with DISCOVERY_JOB_LOCK:
-                                DISCOVERY_JOB["devices"] = sorted(found.values(), key=lambda item: item["ip"])
                 with DISCOVERY_JOB_LOCK:
-                    DISCOVERY_JOB["completed"] += len(batch)
+                    DISCOVERY_JOB["batch_start"] = batch[0]
+                    DISCOVERY_JOB["batch_end"] = batch[-1]
+                    DISCOVERY_JOB["current_ip"] = batch[0]
+                    _update_discovery_timing(DISCOVERY_JOB)
+                with ThreadPoolExecutor(max_workers=48) as pool:
+                    future_to_ip = {pool.submit(scan_host, ip, user, password): ip for ip in batch}
+                    for future in as_completed(future_to_ip):
+                        ip = future_to_ip[future]
+                        result = future.result()
+                        with DISCOVERY_JOB_LOCK:
+                            DISCOVERY_JOB["completed"] += 1
+                            DISCOVERY_JOB["network_completed"] += 1
+                            DISCOVERY_JOB["current_ip"] = ip
+                            if result:
+                                found[result["ip"]] = result
+                                DISCOVERY_JOB["devices"] = sorted(found.values(), key=lambda item: item["ip"])
+                            _update_discovery_timing(DISCOVERY_JOB)
+                        if result:
+                            remember_discovery_network(result["ip"])
         with DISCOVERY_JOB_LOCK:
             DISCOVERY_JOB["devices"] = sorted(found.values(), key=lambda item: item["ip"])
+            _update_discovery_timing(DISCOVERY_JOB)
+            if DISCOVERY_CANCEL.is_set():
+                DISCOVERY_JOB["cancelled"] = True
+                DISCOVERY_JOB["phase"] = "cancelled"
+                cancelled = True
+            elif not DISCOVERY_JOB.get("error"):
+                DISCOVERY_JOB["phase"] = "done"
+        status_log.log(
+            severity="info",
+            category="discovery",
+            code="FULL_SCAN_CANCELLED" if cancelled else "FULL_SCAN_COMPLETED",
+            title="Anulowano skanowanie sieci" if cancelled else "Zakończono pełne skanowanie sieci",
+            message=(
+                f"Skanowanie sieci {', '.join(str(n) for n in networks)} zostało anulowane. Znaleziono urządzeń: {len(found)}."
+                if cancelled
+                else f"Przeskanowano sieci {', '.join(str(n) for n in networks)}. Znaleziono urządzeń: {len(found)}."
+            ),
+            dedup_window=0,
+        )
     except Exception as exc:
         logging.exception("Pełne skanowanie lokalnych sieci nie powiodło się")
         with DISCOVERY_JOB_LOCK:
+            DISCOVERY_JOB["phase"] = "error"
             DISCOVERY_JOB["error"] = "Skanowanie zostało przerwane przez błąd."
+            _update_discovery_timing(DISCOVERY_JOB)
+        status_log.log_classified(
+            exc,
+            title="Błąd pełnego skanowania sieci",
+            context="connection",
+            dedup_window=0,
+        )
     finally:
         with DISCOVERY_JOB_LOCK:
             DISCOVERY_JOB["running"] = False
@@ -2636,7 +2880,7 @@ def discovery_network_candidates() -> list[dict]:
         known_networks = []
     known = {str(network) for network in known_networks}
     try:
-        conn = sqlite3.connect("data/dvrs.db", timeout=0.2)
+        conn = connect_db(timeout=0.2)
         try:
             preferences = {cidr: (bool(enabled), bool(hidden), bool(custom)) for cidr, enabled, hidden, custom in
                            conn.execute("SELECT cidr, enabled, hidden, custom FROM discovery_scan_networks").fetchall()}
@@ -2675,7 +2919,7 @@ def save_discovery_network_preferences(networks: list[str]) -> list[ipaddress.IP
     if len(selected) > 256:
         raise HTTPException(status_code=422, detail="Można wybrać maksymalnie 256 podsieci.")
     known_candidates = [item["cidr"] for item in discovery_network_candidates()]
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         conn.executemany("INSERT INTO discovery_scan_networks (cidr, enabled, hidden) VALUES (?, 0, 0) ON CONFLICT(cidr) DO UPDATE SET enabled = 0, hidden = 0",
                          [(cidr,) for cidr in known_candidates])
@@ -2697,7 +2941,7 @@ def get_rtsp_url_for_stream(stream_name: str) -> str | None:
         m_cam = re.match(r"^camera_(\d+)_s_(\d+)$", stream_name)
         if m_cam:
             cam_id, stream_id = int(m_cam.group(1)), int(m_cam.group(2))
-            conn = sqlite3.connect("data/dvrs.db")
+            conn = connect_db()
             try:
                 row = conn.execute("SELECT ip, port, user, password, rtsp_path FROM cameras WHERE id = ?", (cam_id,)).fetchone()
             finally:
@@ -2723,7 +2967,7 @@ def get_rtsp_url_for_stream(stream_name: str) -> str | None:
                 STREAM_RTSP_SOURCES[stream_name] = clean_url
                 return clean_url
 
-            conn = sqlite3.connect("data/dvrs.db")
+            conn = connect_db()
             try:
                 row = conn.execute("SELECT ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
             finally:
@@ -2859,7 +3103,7 @@ async def get_session(request: Request):
 
 @app.get("/api/dvrs")
 def get_dvrs():
-    conn = sqlite3.connect('data/dvrs.db')
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT id, name, ip, port FROM dvrs")
     dvr_rows = c.fetchall()
@@ -2901,7 +3145,7 @@ def get_dvrs():
 
 @app.get("/api/dvrs/{dvr_id}/channels")
 def get_dvr_channels(dvr_id: int):
-    conn = sqlite3.connect('data/dvrs.db')
+    conn = connect_db()
     c = conn.cursor()
     c.execute(
         "SELECT channel_number, name FROM channels WHERE dvr_id = ? ORDER BY channel_number ASC",
@@ -2912,10 +3156,20 @@ def get_dvr_channels(dvr_id: int):
     return [{"channel_number": r[0], "name": r[1]} for r in rows]
 
 
+_DVR_STATUS_CACHE_LOCK = Lock()
+_DVR_STATUS_CACHE: dict = {"at": 0.0, "payload": {"channels": {}}}
+
+
 @app.get("/api/dvrs/status")
 def get_dvr_channel_status():
-    """Return the current NVR-reported state in parallel; never blocks sequentially on offline NVRs."""
-    conn = sqlite3.connect("data/dvrs.db")
+    """Return the current NVR-reported state in parallel with a shared server-side cache."""
+    cache_ttl = status_log.get_settings()["status_poll_cache_seconds"]
+    now = time.time()
+    with _DVR_STATUS_CACHE_LOCK:
+        if _DVR_STATUS_CACHE["at"] > 0 and (now - _DVR_STATUS_CACHE["at"]) < cache_ttl:
+            return _DVR_STATUS_CACHE["payload"]
+
+    conn = connect_db()
     try:
         rows = conn.execute("SELECT id, ip, port, user, password FROM dvrs").fetchall()
     finally:
@@ -2933,7 +3187,23 @@ def get_dvr_channel_status():
             channel_id = channel.findtext("id")
             connection = (channel.findtext(".//connection") or "").strip().lower()
             if channel_id and channel_id.isdigit():
-                states[str(int(channel_id))] = connection == "connected"
+                ch_num = int(channel_id)
+                is_connected = connection == "connected"
+                states[str(ch_num)] = is_connected
+                if not is_connected:
+                    status_log.log(
+                        severity="medium",
+                        category="video",
+                        code="CHANNEL_DISCONNECTED",
+                        title=f"Kanał {ch_num} bez sygnału",
+                        message=f"Rejestrator {ip} odpowiada, ale kanał {ch_num} zgłasza brak podłączonej kamery lub brak obrazu ({connection or 'disconnected'}).",
+                        hint="Sprawdź zasilanie kamery, przewód sieciowy oraz ustawienia kanału w rejestratorze.",
+                        device_type="nvr",
+                        device_id=dvr_id,
+                        device_ip=ip,
+                        channel=ch_num,
+                        dedup_window=300.0,
+                    )
         return str(dvr_id), states
 
     result: dict[str, dict[str, bool]] = {}
@@ -2942,7 +3212,11 @@ def get_dvr_channel_status():
             for dvr_key, statuses in pool.map(_probe_status, rows):
                 if statuses is not None:
                     result[dvr_key] = statuses
-    return {"channels": result}
+    payload = {"channels": result}
+    with _DVR_STATUS_CACHE_LOCK:
+        _DVR_STATUS_CACHE["at"] = time.time()
+        _DVR_STATUS_CACHE["payload"] = payload
+    return payload
 
 
 @app.post("/api/dvrs/test")
@@ -2956,7 +3230,7 @@ def add_dvr(nvr: NVR):
     channels = fetch_nvr_channels(nvr)
     vendor = nvr.vendor or ("Hikvision" if (nvr.port != 34567 and is_hikvision_nvr(nvr.ip, nvr.user, nvr.password)) else None)
 
-    conn = sqlite3.connect('data/dvrs.db')
+    conn = connect_db()
     c = conn.cursor()
     c.execute(
         "INSERT INTO dvrs (name, ip, port, user, password, vendor) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2972,13 +3246,25 @@ def add_dvr(nvr: NVR):
 
     conn.commit()
     conn.close()
+    status_log.log(
+        severity="info",
+        category="device",
+        code="NVR_ADDED",
+        title="Dodano rejestrator NVR",
+        message=f"Dodano rejestrator „{nvr.name}” ({nvr.ip}:{nvr.port}, kanały: {len(channels)}).",
+        device_type="nvr",
+        device_id=dvr_id,
+        device_name=nvr.name,
+        device_ip=nvr.ip,
+        dedup_window=0,
+    )
     Thread(target=get_nvr_channel_camera_config, args=(dvr_id, 1), daemon=True).start()
     return {"status": "success", "dvr_id": dvr_id, "channels_count": len(channels)}
 
 
 @app.get("/api/devices/{device_type}/{device_id}/config")
 def get_device_config(device_type: Literal["nvr", "camera"], device_id: int):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         if device_type == "nvr":
             row = conn.execute("SELECT name, ip, port, user FROM dvrs WHERE id = ?", (device_id,)).fetchone()
@@ -3334,7 +3620,7 @@ def set_nvr_device_time(ip: str, port: int, user: str, password: str,
 
 
 def device_time(device_type: Literal["nvr", "camera"], device_id: int) -> dict:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         table = "cameras" if device_type == "camera" else "dvrs"
         row = conn.execute(f"SELECT ip, port, user, password FROM {table} WHERE id = ?", (device_id,)).fetchone()
@@ -3384,7 +3670,7 @@ def parse_manual_date_and_clock(manual_date: str, manual_clock: str, manual_time
 @app.post("/api/devices/{device_type}/{device_id}/time/sync")
 def sync_device_time(device_type: Literal["nvr", "camera"], device_id: int,
                      payload: DeviceTimeSyncRequest | None = Body(default=None)):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         table = "cameras" if device_type == "camera" else "dvrs"
         row = conn.execute(f"SELECT ip, port, user, password FROM {table} WHERE id = ?", (device_id,)).fetchone()
@@ -3457,7 +3743,7 @@ def sync_device_time(device_type: Literal["nvr", "camera"], device_id: int,
 
 
 def load_time_sync_settings() -> dict:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute("""SELECT source, ntp_server, manual_time, interval_minutes,
                               target_keys, enabled, last_run_at, dst_enabled
@@ -3508,7 +3794,7 @@ def resolve_time_source(settings: dict) -> datetime:
 
 
 def selected_time_sync_devices(target_keys: list[str]) -> list[tuple[str, int, str, str, int, str, str]]:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         devices = [("nvr", *row) for row in conn.execute("SELECT id, name, ip, port, user, password FROM dvrs").fetchall()]
         devices += [("camera", *row) for row in conn.execute("SELECT id, name, ip, port, user, password FROM cameras").fetchall()]
@@ -3553,7 +3839,7 @@ def run_time_sync(settings: dict | None = None) -> dict:
             # Baseline one second, with ±1 second jitter, prevents simultaneous bursts.
             time_module.sleep(random.uniform(0, 2))
     now = time_module.time()
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         conn.execute("UPDATE time_sync_settings SET last_run_at = ? WHERE id = 1", (now,))
         conn.commit()
@@ -3655,7 +3941,7 @@ def update_time_sync_settings(update: TimeSyncSettings):
             resolve_time_source(settings)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         conn.execute("""UPDATE time_sync_settings
                         SET source = ?, ntp_server = ?, manual_time = ?, interval_minutes = ?,
@@ -3681,7 +3967,7 @@ def run_time_sync_now():
 
 @app.put("/api/dvrs/{dvr_id}")
 def update_dvr(dvr_id: int, update: NVRUpdate):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         current = conn.execute("SELECT password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
         if not current:
@@ -3704,7 +3990,7 @@ def update_dvr(dvr_id: int, update: NVRUpdate):
 
 
 def sync_dvr_channel_names(dvr_id: int) -> dict:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute("SELECT name, ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
         if not row:
@@ -3736,7 +4022,7 @@ def endpoint_sync_dvr_names(dvr_id: int):
 
 @app.post("/api/dvrs/sync-names")
 def endpoint_sync_all_dvr_names():
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         dvr_ids = [r[0] for r in conn.execute("SELECT id FROM dvrs").fetchall()]
     finally:
@@ -3752,7 +4038,7 @@ def endpoint_sync_all_dvr_names():
 
 @app.delete("/api/dvrs/{dvr_id}")
 def delete_dvr(dvr_id: int):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         exists = conn.execute("SELECT 1 FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
         if not exists:
@@ -3770,7 +4056,7 @@ def delete_dvr(dvr_id: int):
 
 
 def _load_dvr_row(dvr_id: int) -> tuple[str, str, int, str, str]:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute("SELECT name, ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
     finally:
@@ -3781,7 +4067,7 @@ def _load_dvr_row(dvr_id: int) -> tuple[str, str, int, str, str]:
 
 
 def _stored_channel_names(dvr_id: int) -> dict[int, str]:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         rows = conn.execute("SELECT channel_number, name FROM channels WHERE dvr_id = ?", (dvr_id,)).fetchall()
     finally:
@@ -3790,7 +4076,7 @@ def _stored_channel_names(dvr_id: int) -> dict[int, str]:
 
 
 def _persist_channel_name(dvr_id: int, channel_number: int, name: str) -> None:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         existing = conn.execute(
             "SELECT 1 FROM channels WHERE dvr_id = ? AND channel_number = ?",
@@ -3812,7 +4098,7 @@ def _persist_channel_name(dvr_id: int, channel_number: int, name: str) -> None:
 
 
 def _save_channel_password_override(dvr_id: int, channel_number: int, password: str | None) -> None:
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         if password is None:
             conn.execute(
@@ -4404,7 +4690,7 @@ def _resolve_channel_camera_endpoint(dvr_id: int, channel_number: int,
         candidates.append(explicit_password)
 
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             override = conn.execute(
                 "SELECT password FROM nvr_channel_credentials WHERE dvr_id = ? AND channel_number = ?",
                 (dvr_id, channel_number),
@@ -4452,7 +4738,7 @@ def _resolve_channel_camera_endpoint(dvr_id: int, channel_number: int,
 
     if cam_ip:
         try:
-            with sqlite3.connect("data/dvrs.db") as conn:
+            with connect_db() as conn:
                 standalone = conn.execute("SELECT password FROM cameras WHERE ip = ?", (cam_ip,)).fetchone()
             if standalone and standalone[0] and standalone[0] not in candidates:
                 candidates.append(standalone[0])
@@ -4685,7 +4971,7 @@ def endpoint_sync_nvr_channel_camera_time(
 
 @app.delete("/api/cameras/{camera_id}")
 def delete_camera(camera_id: int):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         exists = conn.execute("SELECT 1 FROM cameras WHERE id = ?", (camera_id,)).fetchone()
         if not exists:
@@ -4700,7 +4986,7 @@ def delete_camera(camera_id: int):
 
 @app.delete("/api/dvrs/{dvr_id}/channels/{channel_number}")
 def delete_dvr_channel(dvr_id: int, channel_number: int):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         cursor = conn.execute("DELETE FROM channels WHERE dvr_id = ? AND channel_number = ?", (dvr_id, channel_number))
         if cursor.rowcount == 0:
@@ -4765,7 +5051,7 @@ def clean_cache():
             except Exception:
                 pass
 
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         active_paths = [r[0] for r in conn.execute("SELECT result_path FROM download_jobs WHERE status = 'processing'").fetchall() if r[0]]
     finally:
@@ -4790,10 +5076,19 @@ def clean_cache():
                     except Exception:
                         pass
 
+    freed_mb = round(freed_bytes / (1024 * 1024), 1)
+    status_log.log(
+        severity="info",
+        category="cache",
+        code="CACHE_CLEANED",
+        title="Wyczyszczono pamięć podręczną",
+        message=f"Usunięto {deleted_files} plików/katalogów tymczasowych (zwolniono {freed_mb} MB).",
+        dedup_window=0,
+    )
     return {
         "status": "success",
         "freed_bytes": freed_bytes,
-        "freed_mb": round(freed_bytes / (1024 * 1024), 1),
+        "freed_mb": freed_mb,
         "freed_gb": round(freed_bytes / (1024 * 1024 * 1024), 2),
         "deleted_files": deleted_files
     }
@@ -4801,7 +5096,7 @@ def clean_cache():
 
 @app.get("/api/devices")
 def get_devices():
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         rows = conn.execute("SELECT id, name, ip, port, vendor FROM dvrs ORDER BY name").fetchall()
         devices = [{"id": r[0], "type": "nvr", "name": r[1], "ip": r[2], "port": r[3], "vendor": r[4],
@@ -4830,7 +5125,7 @@ def scan_devices(request: DeviceScanRequest):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     found: dict[str, dict] = {}
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         known_nvr_ips = {row[0] for row in conn.execute("SELECT ip FROM dvrs")}
     finally:
@@ -4876,9 +5171,23 @@ def start_full_local_scan(request: DeviceScanRequest):
         if DISCOVERY_JOB["running"]:
             raise HTTPException(status_code=409, detail="Pełne skanowanie już trwa.")
         DISCOVERY_CANCEL.clear()
-        DISCOVERY_JOB.update({"running": True, "cancelled": False, "network": str(networks[0]),
-                              "completed": 0, "total": total, "devices": [], "error": "",
-                              "networks": [str(network) for network in networks], "network_index": 1})
+        DISCOVERY_JOB.update({
+            "running": True, "cancelled": False, "phase": "scanning",
+            "network": str(networks[0]), "network_index": 1,
+            "network_completed": 0, "network_total": max(0, networks[0].num_addresses - 2),
+            "completed": 0, "total": total,
+            "current_ip": "", "batch_start": "", "batch_end": "",
+            "started_at": time.time(), "elapsed_seconds": 0.0, "rate_per_second": 0.0, "eta_seconds": None,
+            "devices": [], "error": "", "networks": [str(network) for network in networks],
+        })
+        status_log.log(
+            severity="info",
+            category="discovery",
+            code="FULL_SCAN_STARTED",
+            title="Rozpoczęto pełne skanowanie sieci",
+            message=f"Skanowanie sieci: {', '.join(str(n) for n in networks)} ({total} adresów IP).",
+            dedup_window=0,
+        )
         Thread(target=full_local_scan_worker, args=(networks, request.user, request.password), daemon=True).start()
     return {"networks": [str(network) for network in networks], "total": total}
 
@@ -4893,7 +5202,7 @@ def add_full_local_scan_candidates(selection: DiscoveryNetworkSelection):
     existing = [item["cidr"] for item in discovery_network_candidates() if item["enabled"]]
     save_discovery_network_preferences([*existing, *selection.networks])
     custom_networks = [str(ipaddress.ip_network(value, strict=False)) for value in selection.networks]
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         conn.executemany("UPDATE discovery_scan_networks SET custom = 1, hidden = 0 WHERE cidr = ?",
                          [(network,) for network in custom_networks])
@@ -4905,7 +5214,7 @@ def add_full_local_scan_candidates(selection: DiscoveryNetworkSelection):
 
 @app.delete("/api/devices/full-scan/candidates")
 def remove_full_local_scan_candidates(selection: DiscoveryNetworkSelection):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         conn.executemany("INSERT INTO discovery_scan_networks (cidr, enabled, hidden) VALUES (?, 0, 1) ON CONFLICT(cidr) DO UPDATE SET enabled = 0, hidden = 1",
                          [(value,) for value in selection.networks])
@@ -4918,6 +5227,8 @@ def remove_full_local_scan_candidates(selection: DiscoveryNetworkSelection):
 @app.get("/api/devices/full-scan/status")
 def full_local_scan_status():
     with DISCOVERY_JOB_LOCK:
+        if DISCOVERY_JOB.get("running"):
+            _update_discovery_timing(DISCOVERY_JOB)
         return dict(DISCOVERY_JOB)
 
 
@@ -4933,7 +5244,17 @@ def test_camera(camera: Camera):
         with socket.create_connection((camera.ip, camera.port), timeout=3):
             pass
     except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"Nie można połączyć się z kamerą RTSP: {exc}") from exc
+        info = status_log.log_classified(
+            exc,
+            title=f"Połączenie RTSP z kamerą ({camera.name or camera.ip})",
+            context="connection",
+            device_type="camera",
+            device_name=camera.name or "",
+            device_ip=camera.ip,
+            port=camera.port,
+            protocol="RTSP",
+        )
+        raise HTTPException(status_code=400, detail=info["message"]) from exc
     resolve_camera_connection(camera)
     verify_camera_rtsp(camera)
     return {"status": "ok", "type": "camera", "rtsp_path": camera.rtsp_path}
@@ -4942,7 +5263,7 @@ def test_camera(camera: Camera):
 @app.post("/api/cameras")
 def add_camera(camera: Camera):
     test_camera(camera)
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         cursor = conn.execute("INSERT INTO cameras (name, ip, port, user, password, rtsp_path) VALUES (?, ?, ?, ?, ?, ?)",
                               (camera.name, camera.ip, camera.port, camera.user, camera.password, camera.rtsp_path))
@@ -4954,12 +5275,24 @@ def add_camera(camera: Camera):
         conn.commit()
     finally:
         conn.close()
+    status_log.log(
+        severity="info",
+        category="device",
+        code="CAMERA_ADDED",
+        title="Dodano kamerę",
+        message=f"Dodano kamerę „{camera.name}” ({camera.ip}:{camera.port}).",
+        device_type="camera",
+        device_id=camera_id,
+        device_name=camera.name,
+        device_ip=camera.ip,
+        dedup_window=0,
+    )
     return {"status": "success", "device_id": camera_id, "type": "camera"}
 
 
 @app.put("/api/cameras/{camera_id}")
 def update_camera(camera_id: int, camera: Camera):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         current = conn.execute("SELECT password FROM cameras WHERE id = ?", (camera_id,)).fetchone()
         if not current:
@@ -4978,7 +5311,7 @@ def update_camera(camera_id: int, camera: Camera):
 @app.post("/api/devices/nvr/{dvr_id}/convert-to-camera")
 def convert_nvr_to_camera(dvr_id: int, camera: Camera):
     """Move a falsely classified recorder into the independent-camera list."""
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute("SELECT name, ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)).fetchone()
         if not row:
@@ -5010,7 +5343,7 @@ def add_device_category(category: DeviceCategory):
     name = category.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Nazwa kategorii nie może być pusta.")
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         cursor = conn.execute("INSERT INTO device_categories (name, hidden) VALUES (?, ?)", (name, category.hidden))
         conn.commit()
@@ -5021,7 +5354,7 @@ def add_device_category(category: DeviceCategory):
 
 @app.put("/api/device-categories/{category_id}")
 def update_device_category(category_id: int, category: DeviceCategory):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         if not conn.execute("SELECT 1 FROM device_categories WHERE id = ?", (category_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Nie znaleziono kategorii.")
@@ -5034,7 +5367,7 @@ def update_device_category(category_id: int, category: DeviceCategory):
 
 @app.delete("/api/device-categories/{category_id}")
 def delete_device_category(category_id: int):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         system = conn.execute("SELECT system_key FROM device_categories WHERE id = ?", (category_id,)).fetchone()
         if not system:
@@ -5051,7 +5384,7 @@ def delete_device_category(category_id: int):
 
 @app.put("/api/device-categories/{category_id}/members")
 def update_category_members(category_id: int, members: CategoryMembers):
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute("SELECT system_key FROM device_categories WHERE id = ?", (category_id,)).fetchone()
         if not row:
@@ -5076,10 +5409,154 @@ def update_category_members(category_id: int, members: CategoryMembers):
     return {"status": "success"}
 
 
+ALLOWED_CAMERA_VIEW_LAYOUTS = {
+    "1x1": 1,
+    "2x1": 2,
+    "2x2": 4,
+    "3x1": 3,
+    "3x2": 6,
+    "3x3": 9,
+    "4x1": 4,
+    "4x2": 8,
+    "4x3": 12,
+    "4x4": 16,
+}
+
+
+def _normalize_camera_view_payload(payload: CameraViewPayload) -> tuple[str, str, list[dict | None]]:
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Nazwa widoku nie może być pusta.")
+    if len(name) > 80:
+        raise HTTPException(status_code=422, detail="Nazwa widoku może mieć maksymalnie 80 znaków.")
+    layout = (payload.layout or "2x2").strip()
+    if layout not in ALLOWED_CAMERA_VIEW_LAYOUTS:
+        raise HTTPException(status_code=422, detail="Nieprawidłowy układ siatki kamer.")
+    max_slots = ALLOWED_CAMERA_VIEW_LAYOUTS[layout]
+    normalized_slots: list[dict | None] = []
+    for item in payload.slots[:max_slots]:
+        if item is None:
+            normalized_slots.append(None)
+            continue
+        key = (item.key or "").strip()
+        if not key or ":" not in key:
+            normalized_slots.append(None)
+            continue
+        normalized_slots.append({
+            "key": key,
+            "label": (item.label or "").strip()[:200],
+            "hq": bool(item.hq),
+        })
+    while len(normalized_slots) < max_slots:
+        normalized_slots.append(None)
+    return name, layout, normalized_slots
+
+
+def _serialize_camera_view_row(row) -> dict:
+    try:
+        raw_slots = json.loads(row[3] or "[]")
+        if not isinstance(raw_slots, list):
+            raw_slots = []
+    except Exception:
+        raw_slots = []
+    return {
+        "id": row[0],
+        "name": row[1],
+        "layout": row[2],
+        "slots": raw_slots,
+        "updated_at": row[4],
+    }
+
+
+@app.get("/api/camera-views")
+def list_camera_views():
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, layout, slots_json, updated_at FROM camera_views ORDER BY name COLLATE NOCASE ASC, id ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_serialize_camera_view_row(row) for row in rows]
+
+
+@app.post("/api/camera-views")
+def create_camera_view(payload: CameraViewPayload):
+    name, layout, slots = _normalize_camera_view_payload(payload)
+    now = time.time()
+    slots_json = json.dumps(slots, ensure_ascii=False)
+    conn = connect_db()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM camera_views WHERE name = ? COLLATE NOCASE", (name,)
+        ).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Widok o tej nazwie już istnieje.")
+        cursor = conn.execute(
+            "INSERT INTO camera_views (name, layout, slots_json, updated_at) VALUES (?, ?, ?, ?)",
+            (name, layout, slots_json, now),
+        )
+        conn.commit()
+        view_id = cursor.lastrowid
+    finally:
+        conn.close()
+    return {
+        "id": view_id,
+        "name": name,
+        "layout": layout,
+        "slots": slots,
+        "updated_at": now,
+    }
+
+
+@app.put("/api/camera-views/{view_id}")
+def update_camera_view(view_id: int, payload: CameraViewPayload):
+    name, layout, slots = _normalize_camera_view_payload(payload)
+    now = time.time()
+    slots_json = json.dumps(slots, ensure_ascii=False)
+    conn = connect_db()
+    try:
+        if not conn.execute("SELECT 1 FROM camera_views WHERE id = ?", (view_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Nie znaleziono widoku.")
+        conflict = conn.execute(
+            "SELECT id FROM camera_views WHERE name = ? COLLATE NOCASE AND id != ?",
+            (name, view_id),
+        ).fetchone()
+        if conflict:
+            raise HTTPException(status_code=409, detail="Inny widok ma już taką nazwę.")
+        conn.execute(
+            "UPDATE camera_views SET name = ?, layout = ?, slots_json = ?, updated_at = ? WHERE id = ?",
+            (name, layout, slots_json, now, view_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "id": view_id,
+        "name": name,
+        "layout": layout,
+        "slots": slots,
+        "updated_at": now,
+    }
+
+
+@app.delete("/api/camera-views/{view_id}")
+def delete_camera_view(view_id: int):
+    conn = connect_db()
+    try:
+        cursor = conn.execute("DELETE FROM camera_views WHERE id = ?", (view_id,))
+        conn.commit()
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Nie znaleziono widoku.")
+    finally:
+        conn.close()
+    return {"status": "success"}
+
+
 @app.put("/api/device-category-assignments")
 def update_device_category_assignments(data: DeviceAssignments):
     """Assign every device to at most one custom category (folder semantics)."""
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         valid_categories = {r[0] for r in conn.execute("SELECT id FROM device_categories WHERE system_key IS NULL")}
         for key, category_id in data.assignments.items():
@@ -5171,6 +5648,18 @@ def start_webrtc_session(offer: WebRTCOffer, request: Request):
     try:
         stream_name = ensure_go2rtc_stream(offer.dvr_id, offer.channel, offer.stream)
         if stream_needs_color_normalization(stream_name):
+            status_log.log(
+                severity="low",
+                category="bandwidth",
+                code="COLOR_NORMALIZATION_FALLBACK",
+                title="Wymagana konwersja kolorów strumienia",
+                message=f"Kanał {offer.channel} (NVR #{offer.dvr_id}) wymaga zgodnej konwersji kolorów — przełączanie na tryb MP4.",
+                hint="Użycie trybu MP4 może zwiększyć obciążenie CPU i opóźnienie podglądu.",
+                device_type="nvr",
+                device_id=offer.dvr_id,
+                channel=offer.channel,
+                dedup_window=300.0,
+            )
             raise HTTPException(
                 status_code=409,
                 detail="Ten strumień wymaga zgodnej konwersji kolorów.",
@@ -5198,9 +5687,25 @@ def start_webrtc_session(offer: WebRTCOffer, request: Request):
         raise
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        raise HTTPException(status_code=502, detail=f"Błąd go2rtc ({e.code}): {err_body}")
+        info = status_log.log_classified(
+            f"HTTP {e.code}: {err_body}",
+            title=f"Błąd WebRTC (NVR #{offer.dvr_id}, kanał {offer.channel})",
+            context="go2rtc",
+            device_type="nvr",
+            device_id=offer.dvr_id,
+            channel=offer.channel,
+        )
+        raise HTTPException(status_code=502, detail=f"Błąd go2rtc ({e.code}): {info['message']}")
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Błąd połączenia z go2rtc: {str(e)}")
+        info = status_log.log_classified(
+            e,
+            title=f"Błąd połączenia WebRTC (NVR #{offer.dvr_id}, kanał {offer.channel})",
+            context="go2rtc",
+            device_type="nvr",
+            device_id=offer.dvr_id,
+            channel=offer.channel,
+        )
+        raise HTTPException(status_code=502, detail=info["message"])
 
 
 @app.post("/api/cameras/{camera_id}/webrtc")
@@ -5230,7 +5735,14 @@ def start_camera_webrtc_session(camera_id: int, offer: WebRTCOffer, request: Req
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Błąd połączenia z kamerą: {exc}") from exc
+        info = status_log.log_classified(
+            exc,
+            title=f"Błąd połączenia WebRTC (kamera #{camera_id})",
+            context="go2rtc",
+            device_type="camera",
+            device_id=camera_id,
+        )
+        raise HTTPException(status_code=502, detail=info["message"]) from exc
 
 
 @app.get("/api/stream.mp4")
@@ -5280,7 +5792,7 @@ def proxy_camera_mp4_stream(camera_id: int, stream: int = 2):
 
 def get_recording_dvr(dvr_id: int) -> tuple[str, str, int, str, str]:
     """Zwraca dane połączenia do NVR, nie wystawiając hasła poza proces."""
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     try:
         row = conn.execute(
             "SELECT name, ip, port, user, password FROM dvrs WHERE id = ?", (dvr_id,)
@@ -5312,7 +5824,7 @@ def validate_recording_request(date: str, filename: str | None, start_time: str 
 @app.get("/api/recordings/days")
 def get_recording_days(dvr_id: int, channel: int, year: int, month: int):
     """Zwraca listę dni w podanym miesiącu i roku, dla których na danym kanale istnieją nagrania."""
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT ip, user, password, vendor FROM dvrs WHERE id = ?", (dvr_id,))
     row = c.fetchone()
@@ -5372,7 +5884,7 @@ def get_recording_days(dvr_id: int, channel: int, year: int, month: int):
 @app.get("/api/recordings/files")
 def get_recording_files(dvr_id: int, channel: int, date: str):
     """Pobiera listę plików nagrań dla wybranego kontrolera, kanału i daty (YYYY-MM-DD)."""
-    conn = sqlite3.connect("data/dvrs.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT ip, user, password, vendor FROM dvrs WHERE id = ?", (dvr_id,))
     row = c.fetchone()
@@ -6032,7 +6544,7 @@ def update_download_job(job_id: str, **values):
     if not values:
         return
     assignments = ", ".join(f"{column} = ?" for column in values)
-    with sqlite3.connect("data/dvrs.db") as conn:
+    with connect_db() as conn:
         conn.execute(f"UPDATE download_jobs SET {assignments} WHERE id = ?", (*values.values(), job_id))
 
 
@@ -6082,7 +6594,7 @@ class DownloadJobs:
     def start(self):
         if self.threads:
             return
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             conn.execute("UPDATE download_jobs SET status = 'queued', started_at = NULL, stage = 'Oczekuje po restarcie' WHERE status = 'processing'")
             pending = conn.execute("SELECT id FROM download_jobs WHERE status = 'queued' ORDER BY created_at").fetchall()
         for (job_id,) in pending:
@@ -6109,7 +6621,7 @@ class DownloadJobs:
             if event is not None:
                 event.set()
                 return True
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             row = conn.execute("SELECT status FROM download_jobs WHERE id = ?", (job_id,)).fetchone()
             if row and row[0] == "queued":
                 conn.execute("UPDATE download_jobs SET status = 'cancelled', stage = 'Anulowane przez użytkownika', finished_at = ? WHERE id = ?",
@@ -6138,7 +6650,7 @@ class DownloadJobs:
                 self.queue.task_done()
 
     def _run(self, job_id: str):
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             row = conn.execute(
                 """SELECT id, dvr_id, channel, recording_date, filename, start_time, end_time,
                           output_format, quality, fps, anonymized, clip_duration_seconds
@@ -6540,7 +7052,7 @@ def create_download_job(payload: DownloadJobRequest, request: Request):
     start_time, end_time = validate_recording_request(payload.date, payload.filename,
                                                        payload.start_time, payload.end_time)
     clip_seconds = estimate_requested_clip_seconds(payload.filename, start_time, end_time)
-    with sqlite3.connect("data/dvrs.db") as conn:
+    with connect_db() as conn:
         dvr = conn.execute("SELECT name FROM dvrs WHERE id = ?", (payload.dvr_id,)).fetchone()
         if not dvr:
             raise HTTPException(status_code=404, detail="Nie znaleziono rejestratora.")
@@ -6565,7 +7077,7 @@ def load_owned_job(job_id: str, owner_id: str):
     columns = ("id, created_at, started_at, finished_at, dvr_id, dvr_name, channel, camera_name, recording_date, "
                "start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress, "
                "result_name, error, duration_seconds, clip_duration_seconds, downloaded_bytes")
-    with sqlite3.connect("data/dvrs.db") as conn:
+    with connect_db() as conn:
         row = conn.execute(f"SELECT {columns} FROM download_jobs WHERE id = ? AND owner_id = ?", (job_id, owner_id)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Nie znaleziono zadania pobrania.")
@@ -6579,7 +7091,7 @@ def list_download_jobs(request: Request):
     columns = ("id, created_at, started_at, finished_at, dvr_id, dvr_name, channel, camera_name, recording_date, "
                "start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress, "
                "result_name, error, duration_seconds, clip_duration_seconds, downloaded_bytes")
-    with sqlite3.connect("data/dvrs.db") as conn:
+    with connect_db() as conn:
         rows = conn.execute(
             f"SELECT {columns} FROM download_jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT 100",
             (owner_id,),
@@ -6685,7 +7197,7 @@ def list_download_jobs(request: Request):
 @app.get("/api/download-jobs/{job_id}/file")
 def download_job_file(job_id: str, request: Request):
     owner_id = download_owner(request)
-    with sqlite3.connect("data/dvrs.db") as conn:
+    with connect_db() as conn:
         row = conn.execute("SELECT status, result_path, result_name FROM download_jobs WHERE id = ? AND owner_id = ?",
                            (job_id, owner_id)).fetchone()
     if not row:
@@ -6700,7 +7212,7 @@ def download_job_file(job_id: str, request: Request):
 @app.post("/api/download-jobs/{job_id}/cancel")
 def cancel_download_job(job_id: str, request: Request):
     owner_id = download_owner(request)
-    with sqlite3.connect("data/dvrs.db") as conn:
+    with connect_db() as conn:
         row = conn.execute("SELECT owner_id, status FROM download_jobs WHERE id = ?", (job_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Nie znaleziono zadania pobrania.")
@@ -6728,7 +7240,7 @@ def _channel_thumbnail_identity(dvr_id: int, channel: int) -> str:
     cam_ip = ""
     remote_id = ""
     try:
-        with sqlite3.connect("data/dvrs.db") as conn:
+        with connect_db() as conn:
             ch_row = conn.execute(
                 "SELECT name FROM channels WHERE dvr_id = ? AND channel_number = ?",
                 (dvr_id, channel),
@@ -7062,3 +7574,249 @@ def preview_recording(
         status_code=403,
         detail="Podgląd wideo nagrań archiwalnych jest wyłączony.",
     )
+
+
+@app.get("/api/status/events")
+def get_status_events(
+    severities: str = "",
+    category: str = "",
+    search: str = "",
+    device_ip: str = "",
+    limit: int = 100,
+    offset: int = 0,
+):
+    sev_list = [s.strip() for s in severities.split(",") if s.strip()] if severities else None
+    result = status_log.query(
+        severities=sev_list,
+        category=category,
+        search=search,
+        device_ip=device_ip,
+        limit=limit,
+        offset=offset,
+    )
+    result["categories"] = STATUS_CATEGORY_LABELS
+    result["severities"] = STATUS_SEVERITY_LABELS
+    return result
+
+
+@app.get("/api/status/summary")
+def get_status_summary():
+    return status_log.summary()
+
+
+@app.get("/api/status/settings")
+def get_status_settings():
+    return status_log.get_settings()
+
+
+@app.put("/api/status/settings")
+def update_status_settings(payload: StatusLogSettingsUpdate):
+    updated = status_log.update_settings(
+        payload.retention_days,
+        payload.max_entries,
+        min_severity=payload.min_severity,
+        enabled_categories=payload.enabled_categories,
+        diagnose_interval_seconds=payload.diagnose_interval_seconds,
+        dedup_window_seconds=payload.dedup_window_seconds,
+        status_poll_cache_seconds=payload.status_poll_cache_seconds,
+    )
+    status_log.log(
+        severity="info",
+        category="system",
+        code="STATUS_RETENTION_UPDATED",
+        title="Zmieniono ustawienia dziennika zdarzeń",
+        message=(
+            f"Retencja: {updated['retention_days']} dni, maks. {updated['max_entries']} wpisów, "
+            f"min. ważność: {STATUS_SEVERITY_LABELS.get(updated['min_severity'], updated['min_severity'])}, "
+            f"diagnostyka co {updated['diagnose_interval_seconds']} s, "
+            f"cache statusu NVR: {updated['status_poll_cache_seconds']} s, "
+            f"kategorie: {len(updated['enabled_categories'])}/{len(STATUS_CATEGORY_LABELS)}."
+        ),
+        dedup_window=0,
+    )
+    return updated
+
+
+@app.delete("/api/status/events")
+def clear_status_events():
+    deleted = status_log.clear()
+    status_log.log(
+        severity="info",
+        category="system",
+        code="STATUS_LOG_CLEARED",
+        title="Wyczyszczono dziennik zdarzeń",
+        message=f"Usunięto {deleted} wpisów z zakładki Status.",
+        dedup_window=0,
+    )
+    return {"status": "ok", "deleted": deleted}
+
+
+@app.post("/api/status/events")
+def report_client_status_event(payload: ClientStatusEvent):
+    event_id = status_log.log(
+        severity=payload.severity,
+        category=payload.category,
+        code=payload.code[:64],
+        title=payload.title[:160],
+        message=payload.message[:600],
+        hint=payload.hint[:400],
+        detail=payload.detail[:600],
+        device_type=payload.device_type[:20],
+        device_id=payload.device_id,
+        device_name=payload.device_name[:120],
+        device_ip=payload.device_ip[:64],
+        channel=payload.channel,
+        dedup_window=120.0,
+    )
+    return {"status": "ok", "id": event_id}
+
+
+def _extract_ip_from_rtsp(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.hostname or ""
+    except Exception:
+        return ""
+
+
+def diagnose_go2rtc_streams() -> dict:
+    """Read-only inspection of go2rtc streams; logs actionable server/codec warnings."""
+    try:
+        with urllib.request.urlopen(f"{GO2RTC_API}/api/streams", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        info = status_log.log_classified(
+            exc,
+            title="Brak połączenia z go2rtc",
+            context="go2rtc",
+            device_ip=urllib.parse.urlparse(GO2RTC_API).hostname or "go2rtc",
+            port=urllib.parse.urlparse(GO2RTC_API).port or 1984,
+            dedup_window=300.0,
+        )
+        return {"ok": False, "error": info["message"], "total_streams": 0, "active_streams": 0, "transcoding_streams": []}
+
+    total_streams = len(data)
+    active_streams = 0
+    transcoding: list[dict] = []
+    passthrough_count = 0
+
+    for name, info in sorted(data.items()):
+        producers = info.get("producers") or []
+        consumers = info.get("consumers") or []
+        if not consumers:
+            continue
+        active_streams += 1
+        conn_info = STREAM_CONNECTION_INFO.get(name) or {}
+        cam_ip = conn_info.get("camera_ip") or ""
+        if not cam_ip and producers:
+            cam_ip = _extract_ip_from_rtsp(str(producers[0].get("url") or ""))
+        channel = conn_info.get("channel")
+        dvr_id = conn_info.get("dvr_id")
+        cam_id = conn_info.get("camera_id")
+        stream_id = conn_info.get("stream")
+        stream_label = "HQ" if stream_id == 1 else ("SD" if stream_id == 2 else "live")
+        device_type = "camera" if cam_id else ("nvr" if dvr_id else "")
+
+        p0_active = len(producers) >= 1 and (producers[0].get("bytes_recv") or 0) > 0
+        p1_active = len(producers) >= 2 and (producers[1].get("bytes_recv") or 0) > 0
+
+        if p1_active and not p0_active:
+            mb = round((producers[1].get("bytes_recv") or 0) / (1024 * 1024), 1)
+            transcoding.append({"stream_name": name, "camera_ip": cam_ip, "mb": mb})
+            status_log.log(
+                severity="high",
+                category="bandwidth",
+                code="STREAM_TRANSCODING_FFMPEG",
+                title=f"Transkodowanie CPU ({cam_ip or name})",
+                message=(
+                    f"Strumień {stream_label} ({cam_ip or name}) korzysta z programowego transkodowania "
+                    f"FFmpeg (libx264) zamiast czystego H.264 — mocno obciąża CPU serwera (przesłano {mb} MB)."
+                ),
+                hint=(
+                    f"Zaloguj się do panelu kamery {cam_ip} i sprawdź kodek strumienia (często wystarczy "
+                    f"przełączyć z H.265/HEVC na H.264). To zwykle zbija zużycie CPU w go2rtc niemal do zera."
+                    if cam_ip
+                    else "Sprawdź kodek strumienia w kamerze i ustaw natywne H.264."
+                ),
+                detail=f"stream={name}, producer[0]=nieaktywny, producer[1]=aktywny ({mb} MB)",
+                device_type=device_type,
+                device_id=cam_id or dvr_id,
+                device_ip=cam_ip,
+                channel=channel,
+                dedup_window=600.0,
+            )
+        elif p0_active:
+            passthrough_count += 1
+
+    # Warn about registered NVR relay fallbacks (without flooding).
+    nvr_relay_count = 0
+    for name, conn_info in sorted(STREAM_CONNECTION_INFO.items()):
+        if conn_info.get("mode") != "nvr_relay":
+            continue
+        nvr_relay_count += 1
+        cam_ip = conn_info.get("camera_ip") or ""
+        reason = conn_info.get("reason") or "połączenie bezpośrednie niedostępne"
+        status_log.log(
+            severity="low",
+            category="bandwidth",
+            code="STREAM_NVR_RELAY_FALLBACK",
+            title=f"Przekaźnik NVR ({cam_ip or name})",
+            message=f"Kanał {conn_info.get('channel') or '?'} ({cam_ip or name}) używa przekaźnika NVR zamiast połączenia bezpośredniego: {reason}.",
+            hint="Tryb przez NVR zużywa pasmo i limit sesji rejestratora. Sprawdź dostępność kamery w sieci lub inne aktywne sesje RTSP.",
+            detail=f"stream={name}",
+            device_type="nvr",
+            device_id=conn_info.get("dvr_id"),
+            device_ip=cam_ip,
+            channel=conn_info.get("channel"),
+            dedup_window=1800.0,
+        )
+
+    if len(transcoding) >= 2:
+        ips = ", ".join(item["camera_ip"] or item["stream_name"] for item in transcoding)
+        status_log.log(
+            severity="high",
+            category="system",
+            code="GO2RTC_HIGH_TRANSCODE_LOAD",
+            title="Wysokie obciążenie CPU w go2rtc",
+            message=f"W go2rtc jednocześnie transkodowanych jest {len(transcoding)} strumieni ({ips}) — może to powodować przycięcia lub zamrażanie podglądu.",
+            hint="Przestaw kodek wskazanych kamer na H.264 lub ogranicz liczbę jednoczesnych transkodowań.",
+            dedup_window=600.0,
+        )
+
+    if total_streams > 20:
+        status_log.log(
+            severity="low",
+            category="system",
+            code="GO2RTC_MANY_STREAMS",
+            title="Dużo zarejestrowanych strumieni w go2rtc",
+            message=f"W go2rtc jest zarejestrowanych {total_streams} strumieni (aktywnie oglądanych: {active_streams}, czyste H.264: {passthrough_count}, transkodowanych: {len(transcoding)}).",
+            hint="To głównie informacja diagnostyczna — bezczynne strumienie zużywają niewiele RAM, ale utrudniają diagnozę.",
+            dedup_window=3600.0,
+        )
+
+    return {
+        "ok": True,
+        "total_streams": total_streams,
+        "active_streams": active_streams,
+        "passthrough_count": passthrough_count,
+        "transcoding_count": len(transcoding),
+        "transcoding_streams": transcoding,
+        "nvr_relay_count": nvr_relay_count,
+    }
+
+
+async def stream_health_monitor():
+    """Periodically inspect go2rtc stream health and log actionable warnings."""
+    await asyncio.sleep(5)
+    while True:
+        try:
+            await asyncio.to_thread(diagnose_go2rtc_streams)
+        except Exception:
+            logging.exception("Błąd cyklicznej diagnostyki strumieni go2rtc")
+        interval = status_log.get_settings().get("diagnose_interval_seconds", 60)
+        await asyncio.sleep(max(15, int(interval)))
+
+
+@app.post("/api/status/diagnose")
+def run_status_diagnostics():
+    return diagnose_go2rtc_streams()
