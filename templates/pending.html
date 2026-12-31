@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="pl">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Oczekiwanie na akceptację — NVR</title>
+    <style>
+        body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #171717; color: #f4f4f4; font: 16px system-ui, sans-serif; }
+        main { width: min(440px, calc(100% - 48px)); padding: 32px; background: #252525; border: 1px solid #3b3b3b; border-radius: 12px; text-align: center; }
+        p { color: #cfcfcf; line-height: 1.5; }
+        a { display: inline-block; margin-top: 18px; padding: 10px 18px; border-radius: 7px; color: white; text-decoration: none; background: #444; border: 1px solid #666; }
+        .badge { display: inline-block; margin-bottom: 12px; padding: 4px 10px; border-radius: 999px; background: #5a4214; color: #ffd67d; font-size: 13px; }
+    </style>
+</head>
+<body>
+    <main>
+        <div class="badge">Konto oczekuje na akceptację</div>
+        <h1>NVR</h1>
+        <p>Zalogowano jako <strong>{{ email }}</strong>.</p>
+        <p>Twoje konto zostało dodane do listy oczekujących. Dostęp do kamer i nagrań będzie możliwy po akceptacji przez super-administratora lub administratora.</p>
+        <a href="/logout">Wyloguj się</a>
+    </main>
+</body>
+</html>

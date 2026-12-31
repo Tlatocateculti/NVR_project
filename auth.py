@@ -110,6 +110,32 @@ if "microsoft" in settings.providers:
     )
 
 
+def build_oauth_for_config(cfg: dict) -> OAuth:
+    """Create an Authlib OAuth registry dynamically from database auth config."""
+    registry = OAuth()
+    g_id = (cfg.get("google_client_id") or "").strip()
+    g_sec = (cfg.get("google_client_secret") or "").strip()
+    if g_id and g_sec:
+        registry.register(
+            name="google",
+            client_id=g_id,
+            client_secret=g_sec,
+            server_metadata_url=GOOGLE_DISCOVERY_URL,
+            client_kwargs={"scope": "openid email profile"},
+        )
+    m_id = (cfg.get("microsoft_client_id") or "").strip()
+    m_sec = (cfg.get("microsoft_client_secret") or "").strip()
+    if m_id and m_sec:
+        registry.register(
+            name="microsoft",
+            client_id=m_id,
+            client_secret=m_sec,
+            server_metadata_url=MICROSOFT_DISCOVERY_URL,
+            client_kwargs={"scope": "openid email profile"},
+        )
+    return registry
+
+
 def callback_url(request: Request, provider: str) -> str:
     path = str(request.url_for("auth_callback", provider=provider))
     if not settings.public_url:

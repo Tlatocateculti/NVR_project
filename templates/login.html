@@ -15,10 +15,11 @@
 <body>
     <main>
         <h1>NVR</h1>
+        {% if is_test %}<p style="color:#ffd67d;font-size:14px;">Tryb testowej weryfikacji konfiguracji — pierwsze udane logowanie nada rolę właściciela i super-administratora.</p>{% endif %}
         <p>Zaloguj się, aby uzyskać dostęp do kamer i nagrań.</p>
         {% if error %}<p class="error">{{ error }}</p>{% endif %}
         {% for provider in providers %}
-            <a class="{{ provider }}" href="/login/{{ provider }}">
+            <a class="{{ provider }}" href="/login/{{ provider }}{% if is_test %}?test=1{% endif %}">
                 Kontynuuj przez {{ "Google" if provider == "google" else "Microsoft" }}
             </a>
         {% endfor %}

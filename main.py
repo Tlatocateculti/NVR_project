@@ -1,5 +1,5 @@
 from fastapi import Body, FastAPI, Request, HTTPException
-from fastapi.responses import Response, StreamingResponse, FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse, FileResponse, JSONResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
@@ -36,7 +36,15 @@ from status_log import (
     StatusLogStore,
     classify_error,
 )
-from auth import callback_url, oauth, settings as auth_settings
+from auth import build_oauth_for_config, callback_url, oauth, settings as auth_settings
+from security_store import (
+    ANONYMIZED_ONLY_ROLES,
+    DOWNLOAD_MODES,
+    PRIVILEGED_ROLES,
+    ROLE_LABELS,
+    ROLES,
+    SecurityStore,
+)
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -64,6 +72,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 async def app_lifespan(app):
     local_relay.start()
     download_jobs.start()
+    security_store.process_due_owner_transfers()
     status_log.prune()
     status_log.log(
         severity="info",
@@ -154,24 +163,76 @@ os.makedirs("data", exist_ok=True)
 
 @app.middleware("http")
 async def require_login_for_application(request: Request, call_next):
-    """Keep the login callback public; protect every application/API route."""
-    if not auth_settings.enabled:
-        return await call_next(request)
+    """Enforce setup-lock before auth is enabled, and RBAC login afterwards."""
     path = request.url.path
-    public = path.startswith("/login") or path.startswith("/auth/") or path.startswith("/static/")
-    if public or request.session.get("user"):
+    if path.startswith("/static/") or path.startswith("/auth/owner-transfer/confirm"):
         return await call_next(request)
-    if path.startswith("/api/"):
-        return JSONResponse(status_code=401, content={"detail": "Wymagane jest zalogowanie."})
-    return RedirectResponse(url="/login", status_code=303)
+
+    cfg = security_store.get_raw_config()
+    auth_is_enabled = bool(cfg["enabled"]) or bool(auth_settings.enabled)
+
+    if not auth_is_enabled:
+        client_ip = request.client.host if request.client else "unknown"
+        # Allow OAuth test login callback/start to proceed for the locked setup IP.
+        allowed, lock_ip = security_store.check_or_claim_setup_lock(client_ip)
+        if not allowed:
+            msg = (
+                f"Trwa wstępna konfiguracja zabezpieczeń z innego adresu lokalnego ({lock_ip}). "
+                "Dostęp z innych urządzeń jest tymczasowo zablokowany."
+            )
+            if path.startswith("/api/"):
+                return JSONResponse(status_code=403, content={"detail": msg})
+            return HTMLResponse(
+                content=(
+                    "<!doctype html><html lang='pl'><head><meta charset='utf-8'>"
+                    "<title>Konfiguracja w toku — NVR</title></head>"
+                    "<body style='background:#171717;color:#f4f4f4;font-family:system-ui;"
+                    "display:grid;place-items:center;min-height:100vh;margin:0'>"
+                    "<main style='max-width:460px;padding:32px;background:#252525;"
+                    f"border:1px solid #444;border-radius:12px;text-align:center'><h1>NVR</h1><p>{msg}</p></main></body></html>"
+                ),
+                status_code=403,
+            )
+        return await call_next(request)
+
+    public = path.startswith("/login") or path.startswith("/auth/") or path == "/logout"
+    if public:
+        return await call_next(request)
+
+    sess_user = request.session.get("user")
+    if not sess_user:
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"detail": "Wymagane jest zalogowanie."})
+        return RedirectResponse(url="/login", status_code=303)
+
+    db_user = _current_db_user(request)
+    if db_user is not None:
+        if not db_user["active"] or db_user.get("is_expired"):
+            request.session.clear()
+            msg = "To konto zostało dezaktywowane lub jego ważność wygasła."
+            if path.startswith("/api/"):
+                return JSONResponse(status_code=403, content={"detail": msg})
+            return RedirectResponse(url="/login?error=Konto+jest+nieaktywne+lub+wygasło.", status_code=303)
+        if db_user["role"] == "pending":
+            if path == "/pending" or path == "/api/session":
+                return await call_next(request)
+            if path.startswith("/api/"):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Konto oczekuje na akceptację administratora."},
+                )
+            return RedirectResponse(url="/pending", status_code=303)
+
+    response = await call_next(request)
+    return response
 
 
-# Register after the function middleware so the session is available to it.
+# Keep https_only=False so http://localhost always works; HTTPS origins still get SameSite=Lax.
 app.add_middleware(
     SessionMiddleware,
     secret_key=auth_settings.session_secret or secrets.token_urlsafe(48),
     same_site="lax",
-    https_only=auth_settings.cookie_secure,
+    https_only=False,
 )
 
 
@@ -648,6 +709,68 @@ def init_db():
 
 init_db()
 status_log = StatusLogStore("data/dvrs.db")
+security_store = SecurityStore("data/dvrs.db")
+
+
+def _audit_event(
+    *,
+    code: str,
+    title: str,
+    message: str,
+    detail: str = "",
+    device_id: int | None = None,
+    device_name: str = "",
+    channel: int | None = None,
+) -> int:
+    """Write an immutable security/download audit entry to status_events."""
+    return status_log.log(
+        severity="info",
+        category="audit",
+        code=code,
+        title=title,
+        message=message,
+        detail=detail,
+        device_id=device_id,
+        device_name=device_name,
+        channel=channel,
+        dedup_window=0,
+    )
+
+
+def _request_origin(request: Request) -> str:
+    return f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
+
+
+def _get_oauth_registry():
+    cfg = security_store.get_raw_config()
+    if cfg["providers"]:
+        return build_oauth_for_config(cfg), cfg
+    return oauth, cfg
+
+
+def _current_db_user(request: Request) -> dict | None:
+    sess = request.session.get("user")
+    if not sess:
+        return None
+    email = sess.get("email")
+    if not email:
+        return None
+    return security_store.get_user_by_email(email)
+
+
+def _require_privileged_user(request: Request, *, require_super_admin: bool = False) -> dict:
+    """When auth is enabled, enforce admin/super_admin. During initial setup (disabled), allow locked IP."""
+    cfg = security_store.get_raw_config()
+    if not cfg["enabled"] and not auth_settings.enabled:
+        return {"id": 0, "email": "setup@local", "name": "Konfiguracja lokalna", "role": "super_admin", "is_owner": True}
+    user = _current_db_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Wymagane jest zalogowanie.")
+    if require_super_admin and user["role"] != "super_admin":
+        raise HTTPException(status_code=403, detail="Ta operacja wymaga roli super-administratora.")
+    if user["role"] not in PRIVILEGED_ROLES:
+        raise HTTPException(status_code=403, detail="Brak uprawnień administratora.")
+    return user
 
 
 def fetch_nvr_channels(nvr: NVR) -> list[dict]:
@@ -3046,59 +3169,523 @@ async def index(request: Request):
     return templates.TemplateResponse(request=request, name="index.html")
 
 
+@app.get("/pending")
+async def pending_page(request: Request):
+    user = _current_db_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    if user["role"] != "pending":
+        return RedirectResponse(url="/", status_code=303)
+    return templates.TemplateResponse(
+        request=request,
+        name="pending.html",
+        context={"email": user["email"]},
+    )
+
+
 @app.get("/login")
-async def login_page(request: Request, error: str | None = None):
-    if not auth_settings.enabled:
+async def login_page(request: Request, error: str | None = None, test: int = 0):
+    cfg = security_store.get_raw_config()
+    is_test = bool(test) or not cfg["enabled"]
+    providers = list(cfg["providers"]) or list(auth_settings.providers)
+    if not cfg["enabled"] and not auth_settings.enabled and not test:
         return RedirectResponse(url="/", status_code=303)
     return templates.TemplateResponse(
         request=request,
         name="login.html",
-        context={"providers": auth_settings.providers, "error": error},
+        context={"providers": providers, "error": error, "is_test": is_test},
     )
 
 
 @app.get("/login/{provider}")
-async def start_login(request: Request, provider: str):
-    if not auth_settings.enabled or provider not in auth_settings.providers:
+async def start_login(request: Request, provider: str, test: int = 0):
+    registry, cfg = _get_oauth_registry()
+    providers = set(cfg["providers"]) | set(auth_settings.providers)
+    if provider not in providers:
         raise HTTPException(status_code=404, detail="Wybrany dostawca logowania nie jest skonfigurowany.")
-    client = oauth.create_client(provider)
-    return await client.authorize_redirect(request, callback_url(request, provider))
+    if test or not cfg["enabled"]:
+        request.session["oauth_test_mode"] = True
+    else:
+        request.session.pop("oauth_test_mode", None)
+    client = registry.create_client(provider)
+    redirect_uri = (
+        security_store.resolve_callback_url(_request_origin(request), provider)
+        if cfg["providers"]
+        else callback_url(request, provider)
+    )
+    return await client.authorize_redirect(request, redirect_uri)
 
 
 @app.get("/auth/{provider}/callback", name="auth_callback")
 async def auth_callback(request: Request, provider: str):
-    if not auth_settings.enabled or provider not in auth_settings.providers:
+    registry, cfg = _get_oauth_registry()
+    providers = set(cfg["providers"]) | set(auth_settings.providers)
+    if provider not in providers:
         raise HTTPException(status_code=404, detail="Wybrany dostawca logowania nie jest skonfigurowany.")
+    is_test_mode = bool(request.session.get("oauth_test_mode")) or not cfg["enabled"]
     try:
-        client = oauth.create_client(provider)
+        client = registry.create_client(provider)
         token = await client.authorize_access_token(request)
         userinfo = token.get("userinfo") or await client.userinfo(token=token)
         email = userinfo.get("email") or userinfo.get("preferred_username")
         subject = userinfo.get("sub")
         if not email or not subject:
             raise ValueError("Dostawca nie przekazał wymaganych danych konta.")
+        display_name = str(userinfo.get("name") or email)
     except Exception:
         return RedirectResponse(url="/login?error=Nie+udało+się+potwierdzić+logowania.", status_code=303)
+
+    if is_test_mode and not cfg["enabled"]:
+        user = security_store.complete_initial_verification(
+            provider=provider, subject=str(subject), email=str(email), name=display_name
+        )
+        _audit_event(
+            code="AUTH_ENABLED_BY_TEST_LOGIN",
+            title="Włączono uwierzytelnianie (test zakończony sukcesem)",
+            message=f"Użytkownik {user['email']} przeszedł testowe logowanie przez {provider} i został właścicielem oraz super-administratorem.",
+            detail=f"ip={request.client.host if request.client else ''}",
+        )
+    else:
+        user = security_store.record_login(
+            provider=provider, subject=str(subject), email=str(email), name=display_name
+        )
+        _audit_event(
+            code="USER_LOGIN",
+            title="Logowanie użytkownika",
+            message=f"Zalogowano {user['email']} (rola: {user['role_label']}) przez {provider}.",
+            detail=f"ip={request.client.host if request.client else ''}",
+        )
+
     request.session.clear()
     request.session["user"] = {
+        "id": user["id"],
         "provider": provider,
         "subject": str(subject),
-        "email": str(email),
-        "name": str(userinfo.get("name") or email),
+        "email": user["email"],
+        "name": user["name"],
+        "role": user["role"],
+        "is_owner": user["is_owner"],
     }
+    if user["role"] == "pending":
+        return RedirectResponse(url="/pending", status_code=303)
     return RedirectResponse(url="/", status_code=303)
 
 
 @app.get("/logout")
 async def logout(request: Request):
+    cfg = security_store.get_raw_config()
     request.session.clear()
-    return RedirectResponse(url="/login" if auth_settings.enabled else "/", status_code=303)
+    return RedirectResponse(url="/login" if (cfg["enabled"] or auth_settings.enabled) else "/", status_code=303)
 
 
 @app.get("/api/session")
 async def get_session(request: Request):
     """Return only the currently signed-in user's display information."""
-    return {"user": request.session.get("user")}
+    cfg = security_store.get_raw_config()
+    db_user = _current_db_user(request)
+    if db_user:
+        return {
+            "auth_enabled": bool(cfg["enabled"]),
+            "user": {
+                "id": db_user["id"],
+                "email": db_user["email"],
+                "name": db_user["name"],
+                "role": db_user["role"],
+                "role_label": db_user["role_label"],
+                "is_owner": db_user["is_owner"],
+                "expires_at": db_user.get("expires_at"),
+            },
+        }
+    return {"auth_enabled": bool(cfg["enabled"]), "user": request.session.get("user")}
+
+
+@app.get("/auth/owner-transfer/confirm")
+def confirm_owner_transfer(token: str):
+    ok = security_store.confirm_owner_transfer_by_token(token)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Link potwierdzenia jest nieprawidłowy lub wygasł.")
+    _audit_event(
+        code="OWNER_TRANSFER_CONFIRMED",
+        title="Zmiana właściciela potwierdzona mailowo",
+        message="Dotychczasowy właściciel potwierdził przekazanie roli właściciela.",
+    )
+    return RedirectResponse(url="/login", status_code=303)
+
+
+# ---------------------------------------------------------------------------
+# Security, OAuth, SSL, Users, Invitations, Download Approvals, SMTP & Audit
+# ---------------------------------------------------------------------------
+
+@app.get("/api/security/status")
+def security_status(request: Request):
+    cfg = security_store.get_public_config()
+    db_user = _current_db_user(request)
+    can_enable, enable_reason = security_store.can_enable_auth()
+    return {
+        **cfg,
+        "can_enable": can_enable,
+        "can_enable_reason": enable_reason,
+        "role_labels": ROLE_LABELS,
+        "roles": list(ROLES),
+        "download_modes": list(DOWNLOAD_MODES),
+        "pending_owner_transfers": security_store.list_pending_owner_transfers(),
+        "current_user": (
+            {
+                "id": db_user["id"],
+                "email": db_user["email"],
+                "name": db_user["name"],
+                "role": db_user["role"],
+                "role_label": db_user["role_label"],
+                "is_owner": db_user["is_owner"],
+            }
+            if db_user
+            else None
+        ),
+    }
+
+
+@app.post("/api/security/config")
+def save_security_config(request: Request, payload: dict = Body(...)):
+    actor = _require_privileged_user(request)
+    try:
+        updated = security_store.update_oauth_config(
+            google_client_id=payload.get("google_client_id"),
+            google_client_secret=payload.get("google_client_secret"),
+            microsoft_client_id=payload.get("microsoft_client_id"),
+            microsoft_client_secret=payload.get("microsoft_client_secret"),
+            allowed_origins=payload.get("allowed_origins"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _audit_event(
+        code="AUTH_CONFIG_UPDATED",
+        title="Zaktualizowano konfigurację poświadczeń",
+        message=f"Użytkownik {actor['email']} zapisał konfigurację OAuth / adresów logowania.",
+    )
+    return updated
+
+
+@app.post("/api/security/ssl/generate")
+def generate_security_ssl(request: Request, payload: dict = Body(...)):
+    actor = _require_privileged_user(request)
+    url = str(payload.get("url", "")).strip()
+    days = int(payload.get("days", 825) or 825)
+    try:
+        info = security_store.generate_ssl_for_origin(url, days=days)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _audit_event(
+        code="SSL_CERT_GENERATED",
+        title="Wygenerowano certyfikat SSL (self-signed)",
+        message=f"Użytkownik {actor['email']} wygenerował certyfikat dla adresu {info['url']}.",
+    )
+    return info
+
+
+@app.post("/api/security/disable")
+def disable_security_auth(request: Request):
+    actor = _require_privileged_user(request, require_super_admin=True)
+    security_store.disable_auth()
+    _audit_event(
+        code="AUTH_DISABLED",
+        title="Wyłączono uwierzytelnianie",
+        message=f"Super-administrator {actor['email']} wyłączył wymóg logowania.",
+    )
+    return {"enabled": False}
+
+
+@app.get("/api/security/users")
+def list_security_users(request: Request):
+    _require_privileged_user(request)
+    users = security_store.list_users()
+    for u in users:
+        u["permissions"] = security_store.get_user_camera_permissions(u["id"])
+    return {"users": users}
+
+
+@app.post("/api/security/users/{user_id}/role")
+def change_security_user_role(user_id: int, request: Request, payload: dict = Body(...)):
+    actor = _require_privileged_user(request)
+    try:
+        updated = security_store.update_user_role(
+            actor=actor,
+            target_user_id=user_id,
+            new_role=str(payload.get("role", "")),
+            expires_at=payload.get("expires_at"),
+            active=payload.get("active"),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _audit_event(
+        code="USER_ROLE_CHANGED",
+        title="Zmieniono rolę użytkownika",
+        message=f"{actor['email']} zmienił rolę {updated['email']} na {updated['role_label']}.",
+    )
+    return updated
+
+
+@app.post("/api/security/users/{user_id}/permissions")
+def update_security_user_permissions(user_id: int, request: Request, payload: dict = Body(...)):
+    actor = _require_privileged_user(request)
+    perms = payload.get("permissions") or []
+    try:
+        saved = security_store.set_user_camera_permissions(
+            actor=actor, target_user_id=user_id, permissions=perms
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    _audit_event(
+        code="USER_PERMISSIONS_CHANGED",
+        title="Zmieniono uprawnienia do kamer",
+        message=f"{actor['email']} zaktualizował uprawnienia kamer dla użytkownika ID={user_id}.",
+    )
+    return {"permissions": saved}
+
+
+@app.delete("/api/security/users/{user_id}")
+def delete_security_user(user_id: int, request: Request):
+    actor = _require_privileged_user(request)
+    try:
+        security_store.delete_user(actor=actor, target_user_id=user_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    _audit_event(
+        code="USER_DELETED",
+        title="Usunięto konto użytkownika",
+        message=f"{actor['email']} usunął użytkownika ID={user_id}.",
+    )
+    return {"deleted": True}
+
+
+@app.get("/api/security/invitations")
+def list_security_invitations(request: Request):
+    _require_privileged_user(request)
+    return {"invitations": security_store.list_invitations()}
+
+
+@app.post("/api/security/invitations")
+def create_security_invitation(request: Request, payload: dict = Body(...)):
+    actor = _require_privileged_user(request)
+    try:
+        inv = security_store.create_invitation(
+            actor=actor,
+            email=str(payload.get("email", "")),
+            role=str(payload.get("role", "user")),
+            expires_at=payload.get("expires_at"),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    login_link = f"{_request_origin(request)}/login"
+    email_sent, email_err = security_store.send_email(
+        inv["email"],
+        "Zaproszenie do systemu NVR",
+        f"Zostałeś zaproszony do systemu NVR (rola: {ROLE_LABELS.get(inv['role'], inv['role'])}).\n"
+        f"Zaloguj się pod adresem: {login_link}\n",
+    )
+    _audit_event(
+        code="USER_INVITED",
+        title="Utworzono zaproszenie do aplikacji",
+        message=f"{actor['email']} zaprosił {inv['email']} (rola: {inv['role']}).",
+        detail=f"email_sent={email_sent}",
+    )
+    return {**inv, "invite_url": login_link, "email_sent": email_sent, "email_error": email_err}
+
+
+@app.delete("/api/security/invitations/{invitation_id}")
+def delete_security_invitation(invitation_id: int, request: Request):
+    _require_privileged_user(request)
+    security_store.delete_invitation(invitation_id)
+    return {"deleted": True}
+
+
+@app.get("/api/security/download-requests")
+def list_security_download_requests(request: Request):
+    cfg = security_store.get_raw_config()
+    db_user = _current_db_user(request)
+    if cfg["enabled"] and db_user and db_user["role"] not in PRIVILEGED_ROLES:
+        return {"requests": security_store.list_download_requests(user_id=db_user["id"])}
+    _require_privileged_user(request)
+    return {"requests": security_store.list_download_requests()}
+
+
+@app.post("/api/security/download-requests")
+def create_security_download_request(request: Request, payload: dict = Body(...)):
+    db_user = _current_db_user(request)
+    if not db_user:
+        raise HTTPException(status_code=401, detail="Wymagane jest zalogowanie.")
+    if db_user["role"] == "pending":
+        raise HTTPException(status_code=403, detail="Konto oczekuje na akceptację.")
+    req = security_store.create_download_request(
+        user_id=db_user["id"],
+        dvr_id=int(payload.get("dvr_id", 0)),
+        channel=int(payload.get("channel", 0)),
+        recording_date=str(payload.get("recording_date", "")),
+        start_time=str(payload.get("start_time", "")),
+        end_time=str(payload.get("end_time", "")),
+        job_id=str(payload.get("job_id", "")),
+    )
+    _audit_event(
+        code="DOWNLOAD_REQUEST_CREATED",
+        title="Nowa prośba o pobranie nagrania",
+        message=f"Użytkownik {db_user['email']} poprosił o zgodę na pobranie nagrania.",
+        device_id=req["dvr_id"],
+        channel=req["channel"],
+    )
+    return req
+
+
+@app.post("/api/security/download-requests/{request_id}/approve")
+def approve_security_download_request(request_id: int, request: Request, payload: dict = Body(default={})):
+    actor = _require_privileged_user(request)
+    try:
+        updated = security_store.approve_download_request(
+            actor=actor,
+            request_id=request_id,
+            mode=str(payload.get("mode", "once")),
+            expires_at=payload.get("expires_at"),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _audit_event(
+        code="DOWNLOAD_REQUEST_APPROVED",
+        title="Zatwierdzono prośbę o pobranie nagrania",
+        message=f"{actor['email']} zatwierdził wniosek ID={request_id} (tryb: {updated['mode']}).",
+        device_id=updated["dvr_id"],
+        channel=updated["channel"],
+    )
+    return updated
+
+
+@app.post("/api/security/download-requests/{request_id}/reject")
+def reject_security_download_request(request_id: int, request: Request):
+    actor = _require_privileged_user(request)
+    try:
+        updated = security_store.reject_download_request(actor=actor, request_id=request_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _audit_event(
+        code="DOWNLOAD_REQUEST_REJECTED",
+        title="Odrzucono prośbę o pobranie nagrania",
+        message=f"{actor['email']} odrzucił wniosek ID={request_id}.",
+    )
+    return updated
+
+
+@app.get("/api/security/smtp")
+def get_security_smtp(request: Request):
+    _require_privileged_user(request)
+    return security_store.get_public_config()["smtp"]
+
+
+@app.post("/api/security/smtp")
+def save_security_smtp(request: Request, payload: dict = Body(...)):
+    actor = _require_privileged_user(request)
+    saved = security_store.update_smtp_config(
+        enabled=bool(payload.get("enabled")),
+        host=str(payload.get("host", "")),
+        port=int(payload.get("port", 587) or 587),
+        user=str(payload.get("user", "")),
+        password=payload.get("password"),
+        sender=str(payload.get("from", "")),
+        use_tls=bool(payload.get("use_tls", True)),
+    )
+    _audit_event(
+        code="SMTP_CONFIG_UPDATED",
+        title="Zaktualizowano ustawienia SMTP",
+        message=f"{actor['email']} zaktualizował konfigurację serwera poczty.",
+    )
+    return saved
+
+
+@app.post("/api/security/smtp/test")
+def test_security_smtp(request: Request, payload: dict = Body(default={})):
+    actor = _require_privileged_user(request)
+    to_addr = str(payload.get("to") or actor.get("email") or "").strip()
+    if not to_addr or "@" not in to_addr:
+        raise HTTPException(status_code=422, detail="Podaj poprawny adres odbiorcy testu.")
+    ok, err = security_store.send_email(
+        to_addr,
+        "Test SMTP — NVR",
+        "To jest wiadomość testowa z systemu NVR.",
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail=f"Błąd wysyłki SMTP: {err}")
+    return {"sent": True, "to": to_addr}
+
+
+@app.get("/api/security/owner-transfer")
+def get_owner_transfers(request: Request):
+    _require_privileged_user(request)
+    return {
+        "owner": security_store.get_owner(),
+        "pending": security_store.list_pending_owner_transfers(),
+    }
+
+
+@app.post("/api/security/owner-transfer")
+def initiate_security_owner_transfer(request: Request):
+    actor = _require_privileged_user(request, require_super_admin=True)
+    try:
+        req = security_store.initiate_owner_transfer(actor=actor)
+    except (PermissionError, LookupError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    owner = security_store.get_owner()
+    if owner:
+        confirm_url = f"{_request_origin(request)}/auth/owner-transfer/confirm?token={req['confirm_token']}"
+        security_store.send_email(
+            owner["email"],
+            "Procedura zmiany właściciela NVR (14 dni)",
+            f"Super-administrator {actor['email']} zainicjował procedurę zmiany właściciela.\n"
+            f"Jeśli nie reagujesz, zmiana nastąpi automatycznie po 14 dniach.\n"
+            f"Aby potwierdzić zmianę od razu, kliknij: {confirm_url}\n"
+            f"Aby zablokować zmianę, zaloguj się do Ustawień systemu NVR.",
+        )
+    _audit_event(
+        code="OWNER_TRANSFER_INITIATED",
+        title="Zainicjowano procedurę zmiany właściciela (14 dni)",
+        message=f"Super-administrator {actor['email']} uruchomił procedurę 14-dniowego przekazania roli właściciela.",
+    )
+    return req
+
+
+@app.post("/api/security/owner-transfer/{request_id}/cancel")
+def cancel_security_owner_transfer(request_id: int, request: Request, payload: dict = Body(default={})):
+    actor = _require_privileged_user(request, require_super_admin=True)
+    try:
+        updated = security_store.cancel_owner_transfer(
+            owner=actor,
+            request_id=request_id,
+            demote_initiator=bool(payload.get("demote_initiator")),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _audit_event(
+        code="OWNER_TRANSFER_CANCELLED",
+        title="Anulowano zmianę właściciela",
+        message=f"Właściciel {actor['email']} anulował wniosek ID={request_id} (degradacja inicjatora={bool(payload.get('demote_initiator'))}).",
+    )
+    return updated
+
+
+@app.get("/api/security/audit")
+def get_security_audit(request: Request, limit: int = 200, offset: int = 0, search: str = ""):
+    _require_privileged_user(request)
+    return status_log.query(category="audit", search=search, limit=limit, offset=offset, include_audit=True)
 
 
 @app.get("/api/dvrs")
@@ -7197,14 +7784,58 @@ def list_download_jobs(request: Request):
 @app.get("/api/download-jobs/{job_id}/file")
 def download_job_file(job_id: str, request: Request):
     owner_id = download_owner(request)
+    db_user = _current_db_user(request)
+    cfg = security_store.get_raw_config()
     with connect_db() as conn:
-        row = conn.execute("SELECT status, result_path, result_name FROM download_jobs WHERE id = ? AND owner_id = ?",
-                           (job_id, owner_id)).fetchone()
+        row = conn.execute(
+            """SELECT status, result_path, result_name, dvr_id, dvr_name, channel,
+                      camera_name, recording_date, start_time, end_time, anonymized
+               FROM download_jobs WHERE id = ? AND owner_id = ?""",
+            (job_id, owner_id),
+        ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Nie znaleziono zadania pobrania.")
-    status, result_path, result_name = row
+    (
+        status,
+        result_path,
+        result_name,
+        dvr_id,
+        dvr_name,
+        channel,
+        camera_name,
+        rec_date,
+        start_time,
+        end_time,
+        anonymized,
+    ) = row
     if status != "ready" or not result_path or not Path(result_path).is_file():
         raise HTTPException(status_code=409, detail="Plik nie jest jeszcze gotowy.")
+
+    if cfg["enabled"] and db_user:
+        if db_user["role"] in ANONYMIZED_ONLY_ROLES and not bool(anonymized):
+            raise HTTPException(
+                status_code=403,
+                detail="Twoja rola pozwala wyłącznie na pobieranie zanonimizowanych nagrań.",
+            )
+        if db_user["role"] in {"guest", "user"}:
+            allowed, err = security_store.consume_download_permission(user=db_user, job_id=job_id)
+            if not allowed:
+                raise HTTPException(status_code=403, detail=err)
+
+    actor_label = db_user["email"] if db_user else (owner_id or "local")
+    _audit_event(
+        code="RECORDING_DOWNLOADED",
+        title="Pobrano nagranie",
+        message=(
+            f"{actor_label} pobrał plik {result_name or job_id} "
+            f"({dvr_name} / {camera_name}, {rec_date} {start_time}-{end_time}, "
+            f"anonimizowane={'tak' if anonymized else 'nie'})."
+        ),
+        detail=f"job_id={job_id} ip={request.client.host if request.client else ''}",
+        device_id=int(dvr_id),
+        device_name=str(dvr_name),
+        channel=int(channel),
+    )
     return FileResponse(result_path, filename=result_name, media_type="application/octet-stream",
                         headers={"Cache-Control": "no-store"})
 

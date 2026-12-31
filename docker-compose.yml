@@ -27,8 +27,16 @@ services:
   go2rtc:
     image: alexxit/go2rtc:latest
     restart: unless-stopped
+    # Ports 1984 (HTTP API) and 8554 (RTSP) stay internal to the Docker network
+    # so clients cannot bypass web application authentication.
     ports:
-      - "1984:1984"
-      - "8554:8554"
       - "8555:8555/tcp"
       - "8555:8555/udp"
+  smtp:
+    image: boky/postfix:latest
+    restart: unless-stopped
+    environment:
+      ALLOWED_SENDER_DOMAINS: ${SMTP_ALLOWED_SENDER_DOMAINS:-local.nvr}
+      RELAYHOST: ${SMTP_RELAYHOST:-}
+      RELAYHOST_USERNAME: ${SMTP_RELAYHOST_USERNAME:-}
+      RELAYHOST_PASSWORD: ${SMTP_RELAYHOST_PASSWORD:-}

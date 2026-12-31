@@ -601,6 +601,114 @@
                         </div>
                     </div>
                 </details>
+                <details class="settings-group" id="security-settings-group" style="margin-top:16px;" ontoggle="if (this.open) void loadSecuritySettings()">
+                    <summary>Bezpieczeństwo, poświadczenia i użytkownicy</summary>
+                    <div class="settings-group-body" style="display:flex; flex-direction:column; gap:16px;">
+                        <div id="sec-status-banner" style="padding:12px; border:1px solid #3a3a3a; border-radius:8px; background:#1e1e1e; font-size:13px;">
+                            Ładowanie stanu zabezpieczeń...
+                        </div>
+
+                        <div id="sec-owner-transfer-banner" style="display:none; padding:12px; border:1px solid #a66a1c; border-radius:8px; background:#3a2810; font-size:13px;"></div>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">1. Klucze OAuth (Google / Microsoft)</legend>
+                            <p class="settings-help">Włączenie logowania wymaga kluczy co najmniej jednego dostawcy oraz przynajmniej jednego poprawnego adresu. Istniejące sekrety pozostaw puste, jeśli nie chcesz ich zmieniać.</p>
+                            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:10px;">
+                                <div class="form-group">
+                                    <label for="sec-google-id">Google Client ID</label>
+                                    <input id="sec-google-id" type="text" placeholder="...apps.googleusercontent.com">
+                                </div>
+                                <div class="form-group">
+                                    <label for="sec-google-secret">Google Client Secret <span id="sec-google-secret-hint" class="settings-help"></span></label>
+                                    <input id="sec-google-secret" type="password" placeholder="Pozostaw puste, aby zachować">
+                                </div>
+                                <div class="form-group">
+                                    <label for="sec-ms-id">Microsoft Client ID</label>
+                                    <input id="sec-ms-id" type="text" placeholder="Application (client) ID">
+                                </div>
+                                <div class="form-group">
+                                    <label for="sec-ms-secret">Microsoft Client Secret <span id="sec-ms-secret-hint" class="settings-help"></span></label>
+                                    <input id="sec-ms-secret" type="password" placeholder="Pozostaw puste, aby zachować">
+                                </div>
+                            </div>
+                        </fieldset>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">2. Adresy logowania i certyfikaty SSL (self-signed)</legend>
+                            <p class="settings-help"><code>localhost</code> zawsze używa HTTP. Dla każdego innego statycznego adresu DNS/IP możesz wygenerować certyfikat SSL self-signed.</p>
+                            <div id="sec-origins-list" style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <input id="sec-new-origin" type="text" placeholder="np. https://nvr.mojedomowe.lan" style="flex:1; min-width:220px;">
+                                <button type="button" onclick="secAddOrigin()">+ Dodaj adres</button>
+                            </div>
+                            <div style="display:flex; align-items:center; gap:10px; margin-top:12px; flex-wrap:wrap;">
+                                <button type="button" class="btn-success" style="width:auto; margin:0;" onclick="secSaveConfig()">Zapisz klucze i adresy</button>
+                                <span id="sec-config-feedback" class="settings-help" role="status"></span>
+                            </div>
+                        </fieldset>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">3. Testowe logowanie i aktywacja</legend>
+                            <p class="settings-help">Aby w pełni włączyć ochronę, zaloguj się testowo jednym z dodanych dostawców. To konto zostanie właścicielem i super-administratorem, a blokada jednej sesji IP zostanie zdjęta.</p>
+                            <div id="sec-test-actions" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;"></div>
+                        </fieldset>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">4. Użytkownicy, role i zaproszenia</legend>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                                <input id="sec-invite-email" type="email" placeholder="adres@email.pl" style="flex:1; min-width:200px;">
+                                <select id="sec-invite-role">
+                                    <option value="guest">Gość</option>
+                                    <option value="user" selected>Użytkownik</option>
+                                    <option value="advanced_user">Zaawansowany użytkownik</option>
+                                    <option value="admin">Administrator</option>
+                                    <option value="super_admin">Super-administrator</option>
+                                </select>
+                                <button type="button" onclick="secCreateInvitation()">Wyślij / dodaj zaproszenie</button>
+                            </div>
+                            <div id="sec-invite-feedback" class="settings-help" style="margin-bottom:8px;"></div>
+                            <div id="sec-invitations-list" style="margin-bottom:12px; font-size:13px;"></div>
+                            <div id="sec-users-list" style="font-size:13px;"></div>
+                        </fieldset>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">5. Wnioski o pobranie nagrań</legend>
+                            <div id="sec-download-requests-list" style="font-size:13px;"></div>
+                        </fieldset>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">6. Serwer poczty (SMTP)</legend>
+                            <p class="settings-help">W Dockerze dostępny jest wewnętrzny przekaźnik na hoście <code>smtp</code> (port <code>587</code>) albo możesz podać własny serwer SMTP.</p>
+                            <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin-bottom:8px;">
+                                <input id="sec-smtp-enabled" type="checkbox"> Włącz wysyłkę e-mail (SMTP)
+                            </label>
+                            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px;">
+                                <div class="form-group"><label for="sec-smtp-host">Host SMTP</label><input id="sec-smtp-host" type="text" placeholder="smtp"></div>
+                                <div class="form-group"><label for="sec-smtp-port">Port</label><input id="sec-smtp-port" type="number" value="587"></div>
+                                <div class="form-group"><label for="sec-smtp-from">Nadawca (From)</label><input id="sec-smtp-from" type="email" placeholder="nvr@twojadomena.lan"></div>
+                                <div class="form-group"><label for="sec-smtp-user">Użytkownik</label><input id="sec-smtp-user" type="text"></div>
+                                <div class="form-group"><label for="sec-smtp-pass">Hasło <span id="sec-smtp-pass-hint" class="settings-help"></span></label><input id="sec-smtp-pass" type="password"></div>
+                            </div>
+                            <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin-top:8px;">
+                                <input id="sec-smtp-tls" type="checkbox" checked> Użyj STARTTLS
+                            </label>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px;">
+                                <button type="button" class="btn-success" style="width:auto; margin:0;" onclick="secSaveSmtp()">Zapisz SMTP</button>
+                                <button type="button" onclick="secTestSmtp()">Wyślij e-mail testowy</button>
+                                <span id="sec-smtp-feedback" class="settings-help"></span>
+                            </div>
+                        </fieldset>
+
+                        <fieldset style="border:1px solid #3a3a3a; border-radius:8px; padding:12px;">
+                            <legend style="font-size:13px; color:#d0d0d0; padding:0 6px;">7. Właściciel i nieusuwalny rejestr audytu</legend>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+                                <button type="button" onclick="secLoadAudit()">Odśwież audyt pobrań i zdarzeń</button>
+                                <button type="button" id="sec-init-transfer-btn" style="background:#7a2626; border-color:#9e3232; color:#fff;" onclick="secInitiateOwnerTransfer()">Rozpocznij 14-dniową zmianę właściciela</button>
+                            </div>
+                            <div id="sec-audit-list" style="max-height:260px; overflow:auto; font-size:12px;"></div>
+                        </fieldset>
+                    </div>
+                </details>
             </div>
         </div>
 
@@ -923,6 +1031,7 @@
 </div>
 
 <script src="/static/app.js?v=1"></script>
+<script src="/static/security.js?v=1"></script>
 <script type="module" src="/static/downloads.mjs?v=6"></script>
 <script>
     async function showSignedInUser() {

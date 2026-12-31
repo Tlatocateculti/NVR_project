@@ -44,7 +44,10 @@ CATEGORY_LABELS: dict[str, str] = {
     "download": "Pobieranie nagrań",
     "cache": "Pamięć podręczna",
     "system": "System",
+    "audit": "Audyt bezpieczeństwa (nieusuwalny)",
 }
+
+HIDDEN_BY_DEFAULT_CATEGORIES: frozenset[str] = frozenset({"audit"})
 
 # Xiongmai / NETIP return codes observed on DVRIPCam login/command responses.
 XM_RET_MESSAGES: dict[int, tuple[str, str, str, str]] = {
@@ -131,7 +134,7 @@ def clamp_interval(seconds: int, minimum: int = 15, maximum: int = 3600) -> int:
 
 def normalize_enabled_categories(categories: list[str] | None) -> list[str]:
     if categories is None:
-        return list(CATEGORY_LABELS.keys())
+        return [c for c in CATEGORY_LABELS.keys() if c not in HIDDEN_BY_DEFAULT_CATEGORIES]
     return [c for c in dict.fromkeys(categories) if c in CATEGORY_LABELS]
 
 
@@ -642,14 +645,16 @@ class StatusLogStore:
             conn = self._connect()
             try:
                 cur = conn.execute(
-                    "DELETE FROM status_events WHERE last_seen_at < ?",
+                    "DELETE FROM status_events WHERE last_seen_at < ? AND category != 'audit'",
                     (cutoff,),
                 )
                 deleted += max(0, cur.rowcount or 0)
                 cur = conn.execute(
                     """DELETE FROM status_events
-                       WHERE id NOT IN (
+                       WHERE category != 'audit'
+                         AND id NOT IN (
                            SELECT id FROM status_events
+                           WHERE category != 'audit'
                            ORDER BY last_seen_at DESC, id DESC
                            LIMIT ?
                        )""",
@@ -681,15 +686,21 @@ class StatusLogStore:
     ) -> int:
         sev = normalize_severity(severity)
         cat = category if category in CATEGORY_LABELS else "system"
+        is_audit = cat == "audit"
         settings = self.get_settings()
-        if SEVERITY_RANK[sev] < SEVERITY_RANK[settings["min_severity"]]:
-            return 0
-        if cat not in settings["enabled_categories"]:
-            return 0
+        if not is_audit:
+            if SEVERITY_RANK[sev] < SEVERITY_RANK[settings["min_severity"]]:
+                return 0
+            if cat not in settings["enabled_categories"]:
+                return 0
         effective_dedup = (
-            settings["dedup_window_seconds"]
-            if dedup_window == DEDUP_WINDOW_SECONDS
-            else dedup_window
+            0
+            if is_audit
+            else (
+                settings["dedup_window_seconds"]
+                if dedup_window == DEDUP_WINDOW_SECONDS
+                else dedup_window
+            )
         )
         clean_detail = scrub_secrets(detail)
         clean_message = scrub_secrets(message)
@@ -808,6 +819,7 @@ class StatusLogStore:
         device_ip: str = "",
         limit: int = 100,
         offset: int = 0,
+        include_audit: bool = False,
     ) -> dict[str, Any]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -823,6 +835,8 @@ class StatusLogStore:
         if category and category in CATEGORY_LABELS:
             clauses.append("category = ?")
             params.append(category)
+        elif not include_audit:
+            clauses.append("category != 'audit'")
 
         if device_ip:
             clauses.append("device_ip = ?")
@@ -914,7 +928,7 @@ class StatusLogStore:
         with self._lock:
             conn = self._connect()
             try:
-                cur = conn.execute("DELETE FROM status_events")
+                cur = conn.execute("DELETE FROM status_events WHERE category != 'audit'")
                 deleted = max(0, cur.rowcount or 0)
                 conn.commit()
                 return deleted
