@@ -196,6 +196,25 @@ class ArchiveTests(unittest.TestCase):
         # Consumed only pre-keyframe (1) + keyframe (1) + 2 follow-up frames = 4 out of 50
         self.assertEqual(consumed, 4)
 
+    def test_merge_motion_intervals_expands_clamps_and_merges(self):
+        from quii_archive import merge_motion_intervals
+
+        self.assertEqual(merge_motion_intervals([], 120.0), [])
+        self.assertEqual(
+            merge_motion_intervals([(1.0, 2.0), (118.0, 119.5)], 120.0, pre_roll=3.0, post_roll=3.0),
+            [(0.0, 5.0), (115.0, 120.0)],
+        )
+        # Nearby events merge after pre/post-roll expansion.
+        self.assertEqual(
+            merge_motion_intervals([(10.0, 12.0), (17.0, 19.0)], 60.0, pre_roll=3.0, post_roll=3.0, merge_gap=1.0),
+            [(7.0, 22.0)],
+        )
+        # Unordered input events are sorted properly.
+        self.assertEqual(
+            merge_motion_intervals([(40.0, 41.0), (10.0, 11.0)], 60.0, pre_roll=2.0, post_roll=2.0, merge_gap=1.0),
+            [(8.0, 13.0), (38.0, 43.0)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

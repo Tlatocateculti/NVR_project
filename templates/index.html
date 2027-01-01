@@ -261,7 +261,7 @@
                 <p class="settings-help">Maksymalnie dwa nagrania są przygotowywane jednocześnie. Historia jest przypisana do zalogowanego użytkownika lub tej przeglądarki.</p>
                 <div id="download-jobs-current" class="settings-help">Brak aktywnych pobrań.</div>
                 <h3 style="margin:20px 0 8px;">Historia</h3>
-                <div style="overflow-x:auto;"><table class="devices-table"><thead><tr><th>Dzień i godzina</th><th>Rejestrator / kamera</th><th>Zakres nagrania</th><th>Anonimizacja</th><th>Stan</th><th></th></tr></thead><tbody id="download-jobs-history"><tr><td colspan="6" class="devices-result-empty">Ładowanie historii…</td></tr></tbody></table></div>
+                <div style="overflow-x:auto;"><table class="devices-table"><thead><tr><th>Dzień i godzina</th><th>Rejestrator / kamera</th><th>Zakres nagrania</th><th>Opcje</th><th>Stan</th><th></th></tr></thead><tbody id="download-jobs-history"><tr><td colspan="6" class="devices-result-empty">Ładowanie historii…</td></tr></tbody></table></div>
             </section>
         </div>
 
@@ -344,6 +344,8 @@
                             <p class="settings-help">Wyższa jakość zajmuje więcej miejsca. Zmiana jakości może wydłużyć przygotowanie pliku. Eksport obecnie zawiera obraz bez dźwięku.</p>
                             <label class="settings-checkbox" for="download-anonymize"><input id="download-anonymize" type="checkbox">Anonimowość — zasłoń wykryte twarze w pobieranym nagraniu</label>
                             <p class="settings-help">Twarze są wykrywane i zakrywane czarną maską na serwerze, przed wysłaniem pliku do przeglądarki. Opcja wymaga ponownego zakodowania nagrania i może wydłużyć eksport.</p>
+                            <label class="settings-checkbox" for="download-alarm-only"><input id="download-alarm-only" type="checkbox">Tylko alarm — wytnij fragmenty bez ruchu</label>
+                            <p class="settings-help">Zachowuje tylko sekwencje, w których wykryto ruch, z marginesem ok. 3 s przed i 3 s po zdarzeniu. Przy włączonej anonimizacji skraca czas analizy, bo puste odcinki są pomijane.</p>
                         </fieldset>
                         <fieldset class="settings-fieldset" style="margin-top:16px;">
                             <legend>Miniatura orientacyjna kamery (zakładka Nagrania)</legend>

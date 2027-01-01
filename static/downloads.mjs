@@ -1,4 +1,4 @@
-const DEFAULTS = Object.freeze({ format: 'avi', quality: 'original', fps: 'original', askEveryTime: false, anonymize: false });
+const DEFAULTS = Object.freeze({ format: 'avi', quality: 'original', fps: 'original', askEveryTime: false, anonymize: false, alarmOnly: false });
 const STORAGE_KEY = 'nvr.downloads.v1';
 const FORMATS = { avi: 'video/x-msvideo', mp4: 'video/mp4' };
 
@@ -9,6 +9,7 @@ export function normalizeSettings(value = {}) {
         fps: ['original', '15', '10'].includes(value?.fps) ? value.fps : DEFAULTS.fps,
         askEveryTime: value?.askEveryTime === true,
         anonymize: value?.anonymize === true,
+        alarmOnly: value?.alarmOnly === true,
     };
 }
 
@@ -218,6 +219,7 @@ function drawSettings() {
     element('download-quality').value = settings.quality;
     if (element('download-fps')) element('download-fps').value = settings.fps || 'original';
     element('download-anonymize').checked = settings.anonymize;
+    if (element('download-alarm-only')) element('download-alarm-only').checked = settings.alarmOnly;
     element('download-format-note').textContent = settings.quality === 'original'
         ? 'Oryginał zachowuje kodek, rozdzielczość i jakość nagrania. MP4 z HEVC wymaga odtwarzacza obsługującego HEVC.'
         : 'Obraz zostanie zapisany w H.264. Rozdzielczość będzie zmniejszona do wybranego limitu; mniejszych nagrań nie powiększamy.';
@@ -237,6 +239,7 @@ function saveSettings() {
         fps: element('download-fps') ? element('download-fps').value : 'original',
         askEveryTime: element('download-ask').checked,
         anonymize: element('download-anonymize').checked,
+        alarmOnly: element('download-alarm-only') ? element('download-alarm-only').checked : false,
     });
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -345,7 +348,7 @@ async function requestDownload(params) {
         transferMessage('Dodawanie nagrania do kolejki…');
         const response = await fetch('/api/download-jobs', {
             method: 'POST', cache: 'no-store', headers: downloadHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ ...params, format: selected.format, quality: selected.quality, fps: selected.fps, anonymize: selected.anonymize }),
+            body: JSON.stringify({ ...params, format: selected.format, quality: selected.quality, fps: selected.fps, anonymize: selected.anonymize, alarm_only: selected.alarmOnly }),
         });
         if (!response.ok) {
             let message = `Nie udało się pobrać nagrania (${response.status}).`;
@@ -568,7 +571,10 @@ function renderDownloadJobs(jobs) {
             } else if (['queued', 'processing'].includes(job.status)) {
                 action = `<button type="button" data-cancel-job="${escapeHtml(job.id)}" style="background:#8b2b2b; color:#fff; border:1px solid #a33; border-radius:4px; padding:4px 8px; font-size:11px; cursor:pointer;">Zatrzymaj</button>`;
             }
-            return `<tr><td>${new Date(job.created_at * 1000).toLocaleString()}</td><td>${escapeHtml(job.dvr_name)} / ${escapeHtml(job.camera_name)}</td><td>${escapeHtml(job.recording_date)} ${escapeHtml(job.start_time)}–${escapeHtml(job.end_time)}</td><td>${job.anonymized ? 'Tak' : 'Nie'}</td><td data-history-status="${escapeHtml(job.id)}">${historyStatusHtml(job)}</td><td>${action}</td></tr>`;
+            const opts = [];
+            if (job.anonymized) opts.push('Anonimizacja');
+            if (job.alarm_only) opts.push('Tylko alarm');
+            return `<tr><td>${new Date(job.created_at * 1000).toLocaleString()}</td><td>${escapeHtml(job.dvr_name)} / ${escapeHtml(job.camera_name)}</td><td>${escapeHtml(job.recording_date)} ${escapeHtml(job.start_time)}–${escapeHtml(job.end_time)}</td><td>${opts.length ? opts.join(', ') : '—'}</td><td data-history-status="${escapeHtml(job.id)}">${historyStatusHtml(job)}</td><td>${action}</td></tr>`;
         }).join('') : '<tr><td colspan="6" class="devices-result-empty">Nie ma jeszcze pobrań.</td></tr>';
     } else {
         for (const job of active) {
@@ -638,7 +644,7 @@ async function initialize() {
             ? 'Ta przeglądarka nie obsługuje wyboru miejsca zapisu. Użyj aktualnego Chrome lub Edge. Nagrania nie będą zapisywane w przypadkowym folderze.'
             : 'Przy dostępie zdalnym wybór folderu wymaga HTTPS. Lokalnie użyj adresu localhost lub 127.0.0.1.';
     }
-    ['download-ask', 'download-format', 'download-quality', 'download-fps', 'download-anonymize'].forEach(id => element(id)?.addEventListener('change', saveSettings));
+    ['download-ask', 'download-format', 'download-quality', 'download-fps', 'download-anonymize', 'download-alarm-only'].forEach(id => element(id)?.addEventListener('change', saveSettings));
     element('download-choose-folder').addEventListener('click', async () => {
         try { await chooseDirectory(); } catch (error) {
             if (error.name !== 'AbortError') settingsMessage(error.message || 'Nie udało się wybrać folderu.', true);

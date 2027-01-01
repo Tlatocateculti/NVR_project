@@ -15,6 +15,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 
 
@@ -620,6 +621,258 @@ def convert_video(source: Path, target: Path, codec, fps, preview=False, quality
             process.stdout.close()
     if process.returncode or not target.exists() or target.stat().st_size == 0:
         raise ArchiveError("FFmpeg nie zdołał przetworzyć rzeczywistego nagrania.")
+
+
+def merge_motion_intervals(
+    events: list[tuple[float, float]],
+    duration_sec: float,
+    pre_roll: float = 3.0,
+    post_roll: float = 3.0,
+    merge_gap: float = 1.0,
+    min_clip: float = 1.0,
+) -> list[tuple[float, float]]:
+    """Expand raw motion events by pre/post-roll, clamp to duration, and merge overlaps."""
+    if not events or duration_sec <= 0:
+        return []
+    expanded: list[tuple[float, float]] = []
+    for raw_start, raw_end in events:
+        if raw_end < raw_start:
+            raw_start, raw_end = raw_end, raw_start
+        start = max(0.0, float(raw_start) - max(0.0, float(pre_roll)))
+        end = min(float(duration_sec), float(raw_end) + max(0.0, float(post_roll)))
+        if end > start:
+            expanded.append((start, end))
+    if not expanded:
+        return []
+    expanded.sort(key=lambda pair: (pair[0], pair[1]))
+    merged: list[tuple[float, float]] = [expanded[0]]
+    gap = max(0.0, float(merge_gap))
+    for start, end in expanded[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + gap:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    min_len = min(max(0.0, float(min_clip)), float(duration_sec))
+    return [(round(s, 3), round(e, 3)) for s, e in merged if (e - s) >= min_len]
+
+
+def detect_motion_intervals(
+    source: Path,
+    progress_callback=None,
+    is_cancelled=None,
+    pre_roll: float | None = None,
+    post_roll: float | None = None,
+    merge_gap: float = 1.0,
+    min_area_ratio: float | None = None,
+    sample_fps: float | None = None,
+) -> tuple[list[tuple[float, float]], float]:
+    """Scan a video container with OpenCV MOG2 background subtraction and return motion intervals."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as exc:
+        raise ArchiveError("Detekcja ruchu nie jest dostępna: brakuje modułu OpenCV.") from exc
+
+    if pre_roll is None:
+        try:
+            pre_roll = max(0.0, min(30.0, float(os.environ.get("ARCHIVE_ALARM_PRE_ROLL", "3.0"))))
+        except ValueError:
+            pre_roll = 3.0
+    if post_roll is None:
+        try:
+            post_roll = max(0.0, min(30.0, float(os.environ.get("ARCHIVE_ALARM_POST_ROLL", "3.0"))))
+        except ValueError:
+            post_roll = 3.0
+    if sample_fps is None:
+        try:
+            sample_fps = max(1.0, min(15.0, float(os.environ.get("ARCHIVE_ALARM_SAMPLE_FPS", "4.0"))))
+        except ValueError:
+            sample_fps = 4.0
+    if min_area_ratio is None:
+        try:
+            min_area_ratio = max(0.001, min(0.5, float(os.environ.get("ARCHIVE_ALARM_MIN_AREA_RATIO", "0.008"))))
+        except ValueError:
+            min_area_ratio = 0.008
+    try:
+        max_global_change = max(0.2, min(1.0, float(os.environ.get("ARCHIVE_ALARM_MAX_GLOBAL_CHANGE", "0.60"))))
+    except ValueError:
+        max_global_change = 0.60
+
+    cv2.setNumThreads(max(1, min(2, anonymize_worker_count())))
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise ArchiveError("Nie można odczytać nagrania do detekcji ruchu.")
+
+    try:
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0 or fps > 240:
+            fps = 25.0
+        total_frames = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width < 1 or height < 1:
+            raise ArchiveError("Nagranie nie zawiera prawidłowego obrazu do detekcji ruchu.")
+
+        target_w = min(320, width)
+        target_h = max(1, int(round(height * (target_w / width))))
+        frame_step = max(1, int(round(fps / sample_fps)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        subtractor = cv2.createBackgroundSubtractorMOG2(history=50, varThreshold=25, detectShadows=False)
+        min_active_pixels = max(12, int(round(target_w * target_h * min_area_ratio)))
+        max_active_pixels = int(round(target_w * target_h * max_global_change))
+
+        events: list[tuple[float, float]] = []
+        active_start: float | None = None
+        last_motion_t = 0.0
+        frame_idx = 0
+        sampled_count = 0
+        last_progress_at = 0.0
+        last_t = 0.0
+
+        while True:
+            if is_cancelled and is_cancelled():
+                raise ArchiveCancelled("Detekcja ruchu została anulowana przez użytkownika.")
+            if frame_idx % frame_step != 0:
+                ok = capture.grab()
+                if not ok:
+                    break
+                frame_idx += 1
+                continue
+            ok, frame = capture.read()
+            if not ok:
+                break
+            cur_t = frame_idx / fps
+            last_t = cur_t
+
+            small = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            gray = cv2.GaussianBlur(gray, (5, 5), 0)
+            fg_mask = subtractor.apply(gray)
+            sampled_count += 1
+
+            # Let the background model settle on the first two sampled frames.
+            if sampled_count > 2:
+                fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
+                changed_pixels = int(np.count_nonzero(fg_mask))
+                is_motion = min_active_pixels <= changed_pixels <= max_active_pixels
+                if is_motion:
+                    if active_start is None:
+                        active_start = cur_t
+                    last_motion_t = cur_t
+                elif active_start is not None:
+                    events.append((active_start, last_motion_t + (frame_step / fps)))
+                    active_start = None
+
+            frame_idx += 1
+            if progress_callback and total_frames > 0:
+                now = time.monotonic()
+                if now - last_progress_at >= 0.25:
+                    progress_callback(min(0.99, frame_idx / total_frames))
+                    last_progress_at = now
+
+        duration_sec = max(last_t + (1.0 / fps), total_frames / fps if total_frames > 0 else 0.0)
+        if active_start is not None:
+            events.append((active_start, min(duration_sec, last_motion_t + (frame_step / fps))))
+        if progress_callback:
+            progress_callback(1.0)
+        intervals = merge_motion_intervals(
+            events,
+            duration_sec=duration_sec,
+            pre_roll=pre_roll,
+            post_roll=post_roll,
+            merge_gap=merge_gap,
+        )
+        return intervals, duration_sec
+    finally:
+        capture.release()
+
+
+def extract_motion_segments(
+    source: Path,
+    target: Path,
+    intervals: list[tuple[float, float]],
+    is_cancelled=None,
+) -> float:
+    """Cut and concatenate motion intervals from a container video using lossless stream copy."""
+    if not intervals:
+        raise ArchiveError("Nie wykryto ruchu w wybranym zakresie nagrania.")
+    binary = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg")
+    if not binary:
+        raise ArchiveError("Brak FFmpeg na serwerze. Zainstaluj FFmpeg lub ustaw FFMPEG_BIN.")
+
+    seg_dir = Path(tempfile.mkdtemp(prefix="motion-segs-", dir=target.parent))
+    seg_paths: list[Path] = []
+    retained_sec = 0.0
+    try:
+        for idx, (start_sec, end_sec) in enumerate(intervals):
+            if is_cancelled and is_cancelled():
+                raise ArchiveCancelled("Wycinanie fragmentów ruchu zostało anulowane przez użytkownika.")
+            dur = max(0.1, end_sec - start_sec)
+            retained_sec += dur
+            seg_path = seg_dir / f"seg_{idx:05d}.mp4"
+            args = [
+                binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-ss", f"{start_sec:.3f}",
+                "-i", str(source),
+                "-t", f"{dur:.3f}",
+                "-an",
+                "-c:v", "copy",
+                "-avoid_negative_ts", "make_zero",
+                str(seg_path),
+            ]
+            result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    timeout=600, check=False)
+            if result.returncode or not seg_path.exists() or seg_path.stat().st_size == 0:
+                raise ArchiveError("FFmpeg nie zdołał wyciąć fragmentu z ruchem.")
+            seg_paths.append(seg_path)
+
+        if len(seg_paths) == 1:
+            shutil.move(str(seg_paths[0]), str(target))
+            return retained_sec
+
+        concat_list = seg_dir / "concat.txt"
+        lines = []
+        for seg_path in seg_paths:
+            escaped = seg_path.resolve().as_posix().replace("'", "'\\''")
+            lines.append(f"file '{escaped}'\n")
+        concat_list.write_text("".join(lines), encoding="utf-8")
+
+        concat_args = [
+            binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(concat_list),
+            "-an",
+            "-c:v", "copy",
+        ]
+        if target.suffix.lower() == ".mp4":
+            concat_args += ["-movflags", "+faststart"]
+        concat_args.append(str(target))
+        result = subprocess.run(concat_args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                timeout=600, check=False)
+        if result.returncode or not target.exists() or target.stat().st_size == 0:
+            raise ArchiveError("FFmpeg nie zdołał połączyć fragmentów z ruchem.")
+        return retained_sec
+    finally:
+        shutil.rmtree(seg_dir, ignore_errors=True)
+
+
+def filter_motion_video(
+    source: Path,
+    target: Path,
+    progress_callback=None,
+    is_cancelled=None,
+) -> tuple[float, float, int]:
+    """Detect motion intervals and write a container containing only active segments."""
+    intervals, total_duration = detect_motion_intervals(
+        source,
+        progress_callback=progress_callback,
+        is_cancelled=is_cancelled,
+    )
+    if not intervals:
+        raise ArchiveError("Nie wykryto ruchu w wybranym zakresie nagrania.")
+    retained = extract_motion_segments(source, target, intervals, is_cancelled=is_cancelled)
+    return retained, total_duration, len(intervals)
 
 
 def anonymize_faces(source: Path, target: Path, progress_callback=None, is_cancelled=None):

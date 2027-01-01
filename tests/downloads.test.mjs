@@ -11,9 +11,9 @@ import {
 
 test('stored settings reject unknown formats and preserve explicit choices', () => {
     assert.deepEqual(normalizeSettings({ format: 'exe', quality: 'invalid', askEveryTime: 'yes' }),
-        { format: 'avi', quality: 'original', fps: 'original', askEveryTime: false, anonymize: false });
-    assert.deepEqual(normalizeSettings({ format: 'mp4', quality: '720p', fps: '15', askEveryTime: true, anonymize: true }),
-        { format: 'mp4', quality: '720p', fps: '15', askEveryTime: true, anonymize: true });
+        { format: 'avi', quality: 'original', fps: 'original', askEveryTime: false, anonymize: false, alarmOnly: false });
+    assert.deepEqual(normalizeSettings({ format: 'mp4', quality: '720p', fps: '15', askEveryTime: true, anonymize: true, alarmOnly: true }),
+        { format: 'mp4', quality: '720p', fps: '15', askEveryTime: true, anonymize: true, alarmOnly: true });
 });
 
 test('suggested filename is portable between Windows and Unix clients', () => {

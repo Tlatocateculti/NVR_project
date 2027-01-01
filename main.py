@@ -26,6 +26,7 @@ from quii_archive import (
     anonymize_worker_count,
     convert_video,
     extract_archive_jpeg,
+    filter_motion_video,
     save_video,
 )
 from local_runtime import LocalRelay
@@ -651,6 +652,7 @@ def init_db():
         "ALTER TABLE download_jobs ADD COLUMN download_seconds REAL NOT NULL DEFAULT 0",
         "ALTER TABLE download_jobs ADD COLUMN process_seconds REAL NOT NULL DEFAULT 0",
         "ALTER TABLE download_jobs ADD COLUMN downloaded_bytes INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE download_jobs ADD COLUMN alarm_only INTEGER NOT NULL DEFAULT 0",
     ):
         try:
             c.execute(migration_sql)
@@ -6580,6 +6582,7 @@ class DownloadJobRequest(BaseModel):
     quality: Literal["original", "1080p", "720p", "480p"] = "original"
     fps: Literal["original", "15", "10"] = "original"
     anonymize: bool = False
+    alarm_only: bool = False
 
 
 def estimate_requested_clip_seconds(filename: str | None, start_time: str | None, end_time: str | None) -> float:
@@ -6764,9 +6767,10 @@ class DownloadProgressTracker:
 
     def __init__(self, job_id: str, clip_seconds: float, anonymized: bool, quality: str,
                  fps_choice: str, rates: dict[str, float], expected_bytes: int = 0,
-                 persist_callback=None):
+                 persist_callback=None, alarm_only: bool = False):
         self.job_id = job_id
         self.anonymized = bool(anonymized)
+        self.alarm_only = bool(alarm_only)
         self.quality = quality or "original"
         self.fps_choice = fps_choice or "original"
         self.rates = dict(rates)
@@ -6810,7 +6814,9 @@ class DownloadProgressTracker:
         self.enc_est = ests["encode"]
 
         if not self.anonymized:
-            if self.quality == "original" and self.fps_choice == "original":
+            if self.alarm_only:
+                self._spans = {"download": (0.0, 25.0), "motion": (25.0, 75.0), "encode": (75.0, 99.5)}
+            elif self.quality == "original" and self.fps_choice == "original":
                 self._spans = {"download": (0.0, 94.0), "encode": (94.0, 99.5)}
             else:
                 dl_share = min(0.85, max(0.35, self.dl_est / max(0.1, self.dl_est + self.enc_est)))
@@ -6826,12 +6832,22 @@ class DownloadProgressTracker:
             p1 = round(99.5 * (dl_share / norm), 1)
             p2 = round(99.5 * ((dl_share + prep_share) / norm), 1)
             p3 = round(99.5 * ((dl_share + prep_share + anon_share) / norm), 1)
-            self._spans = {
-                "download": (0.0, p1),
-                "prep": (p1, p2),
-                "anonymize": (p2, p3),
-                "encode": (p3, 99.5),
-            }
+            if self.alarm_only:
+                m_end = round(p1 + (p2 - p1) * 0.6, 1)
+                self._spans = {
+                    "download": (0.0, p1),
+                    "motion": (p1, m_end),
+                    "prep": (m_end, p2),
+                    "anonymize": (p2, p3),
+                    "encode": (p3, 99.5),
+                }
+            else:
+                self._spans = {
+                    "download": (0.0, p1),
+                    "prep": (p1, p2),
+                    "anonymize": (p2, p3),
+                    "encode": (p3, 99.5),
+                }
 
     def configure_clip(self, clip_seconds: float, expected_bytes: int = 0):
         with self._lock:
@@ -6970,7 +6986,7 @@ class DownloadProgressTracker:
         self._phase_started_at = now_m
         self._stage_samples.clear()
         self._stage_samples.append((now_m, 0.0))
-        span_start, _ = self._spans[phase]
+        span_start, _ = self._spans.get(phase, (self.progress, 99.5))
         self.progress = max(self.progress, round(span_start, 1))
 
     def _remaining_from_fraction_locked(self, frac: float, est_duration: float, now_m: float,
@@ -6993,6 +7009,26 @@ class DownloadProgressTracker:
             est_rem = max(0.2, est_duration * (1.0 - f))
             return max(0.0, (1.0 - blend) * est_rem + blend * live_rem)
         return max(0.2, est_duration - elapsed)
+
+    def start_motion(self, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            self._begin_stage_locked("motion", "Wykrywanie ruchu (tylko alarm)", now_m)
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog, force=True)
+
+    def on_motion_progress(self, fraction: float | None, now_mono: float | None = None):
+        now_m = time_module.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            if self.phase != "motion":
+                self._begin_stage_locked("motion", "Wykrywanie ruchu (tylko alarm)", now_m)
+            f = min(1.0, max(0.0, float(fraction or 0.0)))
+            span_start, span_end = self._spans.get("motion", (25.0, 35.0))
+            self.progress = max(self.progress, round(span_start + (span_end - span_start) * f, 1))
+            self.updated_at = time_module.time()
+            stage, prog = self.stage, self.progress
+        self._maybe_persist(stage, prog)
 
     def start_prep(self, now_mono: float | None = None):
         now_m = time_module.monotonic() if now_mono is None else now_mono
@@ -7140,11 +7176,12 @@ def job_row(row, now=None):
     columns = (
         "id", "created_at", "started_at", "finished_at", "dvr_id", "dvr_name", "channel",
         "camera_name", "recording_date", "start_time", "end_time", "filename", "output_format",
-        "quality", "fps", "anonymized", "status", "stage", "progress", "result_name", "error",
+        "quality", "fps", "anonymized", "alarm_only", "status", "stage", "progress", "result_name", "error",
         "duration_seconds", "clip_duration_seconds", "downloaded_bytes",
     )
     data = dict(zip(columns[:len(row)], row))
     data["anonymized"] = bool(data["anonymized"])
+    data["alarm_only"] = bool(data.get("alarm_only", False))
     data["progress"] = round(float(data["progress"]), 1)
     data["elapsed_seconds"] = round(max(0, (data["finished_at"] or now) - (data["started_at"] or data["created_at"])))
     clip_sec = float(data.get("clip_duration_seconds") or 0.0)
@@ -7240,7 +7277,7 @@ class DownloadJobs:
         with connect_db() as conn:
             row = conn.execute(
                 """SELECT id, dvr_id, channel, recording_date, filename, start_time, end_time,
-                          output_format, quality, fps, anonymized, clip_duration_seconds
+                          output_format, quality, fps, anonymized, alarm_only, clip_duration_seconds
                    FROM download_jobs WHERE id = ? AND status = 'queued'""",
                 (job_id,),
             ).fetchone()
@@ -7248,7 +7285,7 @@ class DownloadJobs:
         if not row:
             return
         (_, dvr_id, channel, date, filename, start_time, end_time,
-         output_format, quality, fps_choice, anonymized, stored_clip_sec) = row
+         output_format, quality, fps_choice, anonymized, alarm_only, stored_clip_sec) = row
         recorder_lock = self._dvr_lock(dvr_id)
         if not recorder_lock.acquire(blocking=False):
             # A number of NVRs allow only one archive session at a time.
@@ -7274,6 +7311,7 @@ class DownloadJobs:
             fps_choice=fps_choice,
             rates=rates,
             persist_callback=report,
+            alarm_only=bool(alarm_only),
         )
         with self.active_trackers_guard:
             self.active_trackers[job_id] = tracker
@@ -7296,7 +7334,7 @@ class DownloadJobs:
             folder, result, result_name = build_queued_recording(
                 dvr_id, channel, date, filename, start_time, end_time, output_format, quality,
                 fps_choice, bool(anonymized), report, is_cancelled=cancel_event.is_set,
-                tracker=tracker,
+                tracker=tracker, alarm_only=bool(alarm_only),
             )
             tracker.finish_all()
             finished = time_module.time()
@@ -7326,6 +7364,13 @@ class DownloadJobs:
             update_download_job(job_id, status="failed", stage="Nie udało się przygotować nagrania", progress=0,
                                 finished_at=time_module.time(), duration_seconds=time_module.time() - started,
                                 error=detail)
+        except Exception as exc:
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+            logging.getLogger(__name__).exception("Nieoczekiwany błąd zadania pobrania %s", job_id)
+            update_download_job(job_id, status="failed", stage="Nie udało się przygotować nagrania", progress=0,
+                                finished_at=time_module.time(), duration_seconds=time_module.time() - started,
+                                error=f"Nieoczekiwany błąd przetwarzania: {type(exc).__name__}: {exc}")
         finally:
             with self.active_trackers_guard:
                 self.active_trackers.pop(job_id, None)
@@ -7340,7 +7385,8 @@ download_jobs = DownloadJobs(ARCHIVE_JOB_LIMIT)
 
 
 def prepare_recording(dvr_id, channel, date, filename, start_time, end_time, preview,
-                      output_format="avi", quality="original", fps_choice="original", anonymize=False):
+                      output_format="avi", quality="original", fps_choice="original", anonymize=False,
+                      alarm_only=False):
     if output_format not in ("avi", "mp4") or quality not in ("original", "1080p", "720p", "480p"):
         raise HTTPException(status_code=422, detail="Nieprawidłowy format lub jakość nagrania.")
     if channel < 1:
@@ -7399,26 +7445,37 @@ def prepare_recording(dvr_id, channel, date, filename, start_time, end_time, pre
         eff_fps = target_fps if (target_fps and target_fps < fps) else fps
         suffix = "mp4" if preview else output_format
         result = folder / f"recording.{suffix}"
+        current_input, current_codec, current_is_container = source, codec, False
+        if alarm_only and not preview:
+            alarm_input = folder / "alarm-input.mp4"
+            convert_video(current_input, alarm_input, current_codec, fps, quality="original",
+                          source_is_container=current_is_container)
+            alarm_filtered = folder / "alarm-filtered.mp4"
+            filter_motion_video(alarm_input, alarm_filtered)
+            current_input, current_codec, current_is_container = alarm_filtered, "h264", True
         if anonymize:
             # Never downscale before detecting faces. The full recorder
-            # archive is wrapped first, then masked, and only then converted
-            # to the quality requested for download.
+            # archive (or motion-filtered segments) is wrapped first, then
+            # masked, and only then converted to the quality requested for download.
             detector_input = folder / "detector-input.mp4"
-            convert_video(source, detector_input, codec, fps, quality="original",
+            convert_video(current_input, detector_input, current_codec, fps, quality="original",
+                          source_is_container=current_is_container,
                           target_fps=target_fps if (target_fps and target_fps < fps) else None)
             masked = folder / "masked.mp4"
             anonymize_faces(detector_input, masked)
             convert_video(masked, result, "h264", eff_fps, preview=preview, quality=quality, source_is_container=True)
         else:
-            convert_video(source, result, codec, fps, preview=preview, quality=quality,
+            convert_video(current_input, result, current_codec, fps, preview=preview, quality=quality,
+                          source_is_container=current_is_container,
                           target_fps=target_fps if (target_fps and target_fps < fps) else None)
         headers = {"Cache-Control": "no-store", "X-Archive-Audio": "none"}
         if preview:
             headers["X-Preview-Seconds"] = str(round(count / fps, 2))
+        alarm_suffix = "-alarm" if (alarm_only and not preview) else ""
         return FileResponse(
             result, media_type="video/mp4" if suffix == "mp4" else "video/x-msvideo",
             filename=(f"nvr-{dvr_id}-ch-{channel}-"
-                      f"{selections[0][1]:%Y-%m-%d_%H-%M-%S}_{selections[-1][2]:%H-%M-%S}.{suffix}"),
+                      f"{selections[0][1]:%Y-%m-%d_%H-%M-%S}_{selections[-1][2]:%H-%M-%S}{alarm_suffix}.{suffix}"),
             content_disposition_type="inline" if preview else "attachment",
             headers=headers,
             background=BackgroundTask(shutil.rmtree, folder, ignore_errors=True),
@@ -7446,7 +7503,8 @@ def prepare_recording(dvr_id, channel, date, filename, start_time, end_time, pre
 
 def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time,
                            output_format, quality, fps_choice, anonymize, report,
-                           is_cancelled=None, tracker: DownloadProgressTracker | None = None):
+                           is_cancelled=None, tracker: DownloadProgressTracker | None = None,
+                           alarm_only: bool = False):
     """Prepare one persisted queue item; the worker owns the temporary folder."""
     if output_format not in ("avi", "mp4") or quality not in ("original", "1080p", "720p", "480p"):
         raise HTTPException(status_code=422, detail="Nieprawidłowy format lub jakość nagrania.")
@@ -7551,6 +7609,44 @@ def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time
             raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
         target_fps = float(fps_choice) if fps_choice in ("15", "10") else None
         eff_fps = target_fps if (target_fps and target_fps < fps) else fps
+        current_input, current_codec, current_is_container = source, codec, hikvision
+        motion_sec = actual_clip_sec
+        if alarm_only:
+            if not current_is_container:
+                alarm_input = folder / "alarm-input.mp4"
+                report("Przygotowanie materiału do detekcji ruchu", 25)
+                convert_video(
+                    current_input,
+                    alarm_input,
+                    current_codec,
+                    fps,
+                    quality="original",
+                    source_is_container=False,
+                    expected_duration_sec=actual_clip_sec,
+                    is_cancelled=is_cancelled,
+                )
+                if is_cancelled and is_cancelled():
+                    raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
+            else:
+                alarm_input = current_input
+            alarm_filtered = folder / "alarm-filtered.mp4"
+            if tracker is not None:
+                tracker.start_motion()
+            else:
+                report("Wykrywanie ruchu (tylko alarm)", 28)
+            motion_sec, _, _ = filter_motion_video(
+                alarm_input,
+                alarm_filtered,
+                progress_callback=(
+                    tracker.on_motion_progress
+                    if tracker is not None
+                    else (lambda fraction: report("Wykrywanie ruchu (tylko alarm)", 28 + (fraction or 0) * 12))
+                ),
+                is_cancelled=is_cancelled,
+            )
+            if is_cancelled and is_cancelled():
+                raise ArchiveCancelled("Pobieranie materiału zostało anulowane przez użytkownika.")
+            current_input, current_codec, current_is_container = alarm_filtered, codec, True
         detector_input = folder / "detector-input.mp4"
         if anonymize:
             if tracker is not None:
@@ -7558,15 +7654,15 @@ def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time
             else:
                 report("Przygotowanie materiału HQ do anonimizacji", 30)
             convert_video(
-                source,
+                current_input,
                 detector_input,
-                codec,
+                current_codec,
                 fps,
                 quality="original",
-                source_is_container=hikvision,
+                source_is_container=current_is_container,
                 target_fps=target_fps if (target_fps and target_fps < fps) else None,
                 progress_callback=tracker.on_prep_progress if tracker is not None else None,
-                expected_duration_sec=actual_clip_sec,
+                expected_duration_sec=motion_sec,
                 is_cancelled=is_cancelled,
             )
             if is_cancelled and is_cancelled():
@@ -7590,9 +7686,9 @@ def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time
                 tracker.start_encode()
             else:
                 report("Kodowanie pliku wynikowego", 88)
-            input_file, input_codec = masked, "h264"
+            input_file, input_codec, input_is_container = masked, "h264", True
         else:
-            input_file, input_codec = source, codec
+            input_file, input_codec, input_is_container = current_input, current_codec, current_is_container
             if tracker is not None:
                 tracker.start_encode()
             else:
@@ -7604,14 +7700,15 @@ def build_queued_recording(dvr_id, channel, date, filename, start_time, end_time
             input_codec,
             eff_fps,
             quality=quality,
-            source_is_container=anonymize or hikvision,
+            source_is_container=input_is_container,
             target_fps=target_fps if (not anonymize and target_fps and target_fps < fps) else None,
             progress_callback=tracker.on_encode_progress if tracker is not None else None,
-            expected_duration_sec=actual_clip_sec,
+            expected_duration_sec=motion_sec,
             is_cancelled=is_cancelled,
         )
+        alarm_suffix = "-alarm" if alarm_only else ""
         result_name = (f"nvr-{dvr_id}-kamera-{channel}-{selection_start:%Y-%m-%d_%H-%M-%S}_"
-                       f"{selection_end:%H-%M-%S}.{output_format}")
+                       f"{selection_end:%H-%M-%S}{alarm_suffix}.{output_format}")
         return folder, result, result_name
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
@@ -7626,9 +7723,11 @@ def download_recording(
     quality: Literal["original", "1080p", "720p", "480p"] = "original",
     fps: Literal["original", "15", "10"] = "original",
     anonymize: bool = False,
+    alarm_only: bool = False,
 ):
     return prepare_recording(dvr_id, channel, date, filename, start_time, end_time, False,
-                             output_format=format, quality=quality, fps_choice=fps, anonymize=anonymize)
+                             output_format=format, quality=quality, fps_choice=fps,
+                             anonymize=anonymize, alarm_only=alarm_only)
 
 
 @app.post("/api/download-jobs")
@@ -7650,19 +7749,19 @@ def create_download_job(payload: DownloadJobRequest, request: Request):
         job_id, created = uuid4().hex, time_module.time()
         conn.execute('''INSERT INTO download_jobs
                      (id, owner_id, created_at, dvr_id, dvr_name, channel, camera_name, recording_date,
-                      start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage,
+                      start_time, end_time, filename, output_format, quality, fps, anonymized, alarm_only, status, stage,
                       progress, clip_duration_seconds)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Oczekuje w kolejce', 0, ?)''',
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Oczekuje w kolejce', 0, ?)''',
                      (job_id, owner_id, created, payload.dvr_id, dvr[0], payload.channel, camera_name,
                       payload.date, start_time, end_time, payload.filename, payload.format, payload.quality,
-                      payload.fps, int(payload.anonymize), round(clip_seconds, 2)))
+                      payload.fps, int(payload.anonymize), int(payload.alarm_only), round(clip_seconds, 2)))
     download_jobs.enqueue(job_id)
     return {"id": job_id, "status": "queued"}
 
 
 def load_owned_job(job_id: str, owner_id: str):
     columns = ("id, created_at, started_at, finished_at, dvr_id, dvr_name, channel, camera_name, recording_date, "
-               "start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress, "
+               "start_time, end_time, filename, output_format, quality, fps, anonymized, alarm_only, status, stage, progress, "
                "result_name, error, duration_seconds, clip_duration_seconds, downloaded_bytes")
     with connect_db() as conn:
         row = conn.execute(f"SELECT {columns} FROM download_jobs WHERE id = ? AND owner_id = ?", (job_id, owner_id)).fetchone()
@@ -7676,7 +7775,7 @@ def list_download_jobs(request: Request):
     owner_id = download_owner(request)
     now = time_module.time()
     columns = ("id, created_at, started_at, finished_at, dvr_id, dvr_name, channel, camera_name, recording_date, "
-               "start_time, end_time, filename, output_format, quality, fps, anonymized, status, stage, progress, "
+               "start_time, end_time, filename, output_format, quality, fps, anonymized, alarm_only, status, stage, progress, "
                "result_name, error, duration_seconds, clip_duration_seconds, downloaded_bytes")
     with connect_db() as conn:
         rows = conn.execute(
